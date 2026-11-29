@@ -183,7 +183,7 @@ jobs:
             tasks: ':kmplayer:publishLinuxArm64PublicationToReleaseShardRepository :kmplayer-compose:publishLinuxArm64PublicationToReleaseShardRepository'
           - id: windows-x64
             name: Windows x64
-            runner: windows-2025
+            runner: ubuntu-24.04
             tasks: ':kmplayer:publishMingwX64PublicationToReleaseShardRepository :kmplayer-compose:publishMingwX64PublicationToReleaseShardRepository'
           - id: macos-x64
             name: macOS x64
@@ -260,12 +260,10 @@ jobs:
         shell: bash
         run: xcodebuild -version
 
-      - name: Verify Windows native toolchain
+      - name: Prepare Kotlin/Native MinGW toolchain
         if: matrix.id == 'windows-x64'
         shell: bash
-        run: |
-          clang++ --version
-          llvm-ar --version
+        run: bash scripts/prepare-mingw-cross-toolchain.sh
 
       - uses: actions/download-artifact@v4
         if: matrix.id == 'jvm'
@@ -301,6 +299,8 @@ jobs:
           if [[ "$TARGET_ID" == "jvm" ]]; then
             export KMPLAYER_JVM_NATIVE_DIR="$GITHUB_WORKSPACE/build/jvm-native"
             set -- -Pkmplayer.requireAllJvmNatives=true
+          elif [[ "$TARGET_ID" == macos-* || "$TARGET_ID" == ios-* ]]; then
+            set -- -Pkotlin.native.enableKlibsCrossCompilation=false
           else
             set --
           fi
@@ -338,6 +338,9 @@ jobs:
             pkg-config \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev
+      - name: Prepare Kotlin/Native MinGW toolchain
+        shell: bash
+        run: bash scripts/prepare-mingw-cross-toolchain.sh
       - name: Publish KMP roots
         shell: bash
         env:
