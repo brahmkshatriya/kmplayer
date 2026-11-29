@@ -38,6 +38,7 @@ import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_play
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_poll_event
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_position_ms
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_render_bgra
+import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_running_time_us
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_seek_ms
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_set_muted
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_set_speed
@@ -46,7 +47,9 @@ import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_set_volume
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_stop
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.COpaquePointer
+import kotlinx.cinterop.FloatVar
 import kotlinx.cinterop.IntVar
+import kotlinx.cinterop.LongVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.cstr
@@ -57,11 +60,11 @@ import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -74,6 +77,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
+
+private const val ProgressRefreshMs = 100L
 
 internal class GStreamerKMPlayerBackend(
     private val handle: CPointer<kmplayer_gst_player>,
@@ -82,9 +88,15 @@ internal class GStreamerKMPlayerBackend(
 ) : KMPlayerBackend {
     private val mutableState = MutableStateFlow(KMPlayerState())
     private val mutableEvents = MutableSharedFlow<KMPlayerEvent>(extraBufferCapacity = 16)
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var closed = false
     private var analyzer: KMGstreamerSpectrumAnalyzer? = null
+    private val spectrumGeneration = MutableStateFlow(0)
+    private data class PendingSpectrum(
+        val runningTimeUs: Long, val sampleRate: Int, val bands: FloatArray, val peak: Float?,
+    )
+    // Only the bus worker accesses queued frames. Controls invalidate them by generation.
+    private val pendingSpectrum = ArrayDeque<PendingSpectrum>()
 
     override fun createAudioAnalyzer(config: KMAudioAnalyzerConfig): KMResult<KMAudioAnalyzer> {
         if (closed) return failure("released", "KMPlayer has been released")
@@ -96,6 +108,7 @@ internal class GStreamerKMPlayerBackend(
         val created = KMGstreamerSpectrumAnalyzer(config) {
             kmplayer_gst_player_set_spectrum(handle, 0, 0)
             analyzer = null
+            spectrumGeneration.update { it + 1 }
         }
         analyzer = created
         return KMResult.Success(created)
@@ -129,16 +142,27 @@ internal class GStreamerKMPlayerBackend(
     ) != 0
 
     private val pollingJob: Job = scope.launch {
+        var lastProgress = TimeSource.Monotonic.markNow()
+        var generation = spectrumGeneration.value
         while (isActive && !closed) {
-            pollEvents()
-            refreshProgress()
-            delay(100)
+            val currentGeneration = spectrumGeneration.value
+            if (currentGeneration != generation) {
+                pendingSpectrum.clear()
+                generation = currentGeneration
+            }
+            // Wait on the bus so spectrum messages can wake the worker immediately.
+            val progressWaitMs = (ProgressRefreshMs - lastProgress.elapsedNow().inWholeMilliseconds).coerceAtLeast(0L)
+            pollEvents(minOf(progressWaitMs, publishDueSpectrum(generation)).toUInt(), generation)
+            if (lastProgress.elapsedNow().inWholeMilliseconds >= ProgressRefreshMs) {
+                refreshProgress()
+                lastProgress = TimeSource.Monotonic.markNow()
+            }
         }
     }
 
     override suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> = memScoped {
-        analyzer?.clear()
         if (closed) return@memScoped failure("released", "KMPlayer has been released")
+        clearSpectrum()
         val ok = kmplayer_gst_player_load(handle, source.uri.cstr.getPointer(this), if (playWhenReady) 1 else 0)
         if (ok == 0) return@memScoped failure("gstreamer-load", "GStreamer rejected the media source")
         mutableState.value = KMPlayerState(
@@ -163,7 +187,7 @@ internal class GStreamerKMPlayerBackend(
     }
 
     override fun stop(): KMResult<Unit> = nativeAction("gstreamer-stop") {
-        analyzer?.clear()
+        clearSpectrum()
         kmplayer_gst_player_stop(handle)
     }.also { result ->
         if (result is KMResult.Success) {
@@ -172,8 +196,14 @@ internal class GStreamerKMPlayerBackend(
     }
 
     override fun seekTo(position: Duration): KMResult<Unit> = nativeAction("gstreamer-seek") {
-        analyzer?.clear()
-        kmplayer_gst_player_seek_ms(handle, position.inWholeMilliseconds.coerceAtLeast(0L))
+        clearSpectrum()
+        val wasBuffering = mutableState.value.isBuffering
+        // A flushing seek discards the current buffer. The bus may only report
+        // the next buffering percentage after the new data starts arriving.
+        mutableState.update { it.copy(isBuffering = true) }
+        val accepted = kmplayer_gst_player_seek_ms(handle, position.inWholeMilliseconds.coerceAtLeast(0L))
+        if (accepted == 0) mutableState.update { it.copy(isBuffering = wasBuffering) }
+        accepted
     }
 
     override fun setVolume(volume: Double): KMResult<Unit> {
@@ -194,6 +224,7 @@ internal class GStreamerKMPlayerBackend(
     override fun setSpeed(speed: Double): KMResult<Unit> {
         if (!speed.isFinite() || speed <= 0.0) return failure("invalid-speed", "speed must be a positive finite value")
         return nativeAction("gstreamer-speed") {
+            clearSpectrum()
             kmplayer_gst_player_set_speed(handle, speed)
         }.also { result ->
             if (result is KMResult.Success) mutableState.update { it.copy(speed = speed) }
@@ -238,8 +269,29 @@ internal class GStreamerKMPlayerBackend(
         }
     }
 
-    private fun pollEvents() {
-        repeat(16) {
+    private fun clearSpectrum() {
+        spectrumGeneration.update { it + 1 }
+        analyzer?.clear()
+    }
+
+    private fun publishDueSpectrum(generation: Int): Long {
+        if (pendingSpectrum.isEmpty() || !mutableState.value.isPlaying) return Long.MAX_VALUE
+        val runningTimeUs = kmplayer_gst_player_running_time_us(handle)
+        if (runningTimeUs < 0) return Long.MAX_VALUE
+        var due: PendingSpectrum? = null
+        while (pendingSpectrum.firstOrNull()?.let { it.runningTimeUs <= runningTimeUs } == true) {
+            due = pendingSpectrum.removeFirst()
+        }
+        if (due != null && generation == spectrumGeneration.value) {
+            analyzer?.publish(due.sampleRate, due.bands, due.peak)
+        }
+        val next = pendingSpectrum.firstOrNull() ?: return Long.MAX_VALUE
+        // Round up for the bus's millisecond timeout, avoiding a busy loop near a sample.
+        return (next.runningTimeUs - runningTimeUs + 999L) / 1_000L
+    }
+
+    private fun pollEvents(timeoutMs: UInt, generation: Int) {
+        repeat(16) { index ->
             val message = ByteArray(2048)
             val event = memScoped {
                 val value = alloc<IntVar>()
@@ -249,6 +301,7 @@ internal class GStreamerKMPlayerBackend(
                         pinned.addressOf(0),
                         message.size.toULong(),
                         value.ptr,
+                        if (index == 0) timeoutMs else 0u,
                     )
                     eventCode to value.value
                 }
@@ -258,16 +311,28 @@ internal class GStreamerKMPlayerBackend(
             when (event.first) {
                 KMPLAYER_GST_EVENT_SPECTRUM.toInt() -> {
                     val active = analyzer ?: return@repeat
+                    if (generation != spectrumGeneration.value) return@repeat
                     val bins = FloatArray(active.bandCount)
-                    val countAndRate = memScoped {
+                    val sample = memScoped {
                         val sampleRate = alloc<IntVar>()
+                        val runningTimeUs = alloc<LongVar>()
+                        val peak = alloc<FloatVar>()
                         val count = bins.usePinned { pinned ->
-                            kmplayer_gst_player_copy_spectrum(handle, pinned.addressOf(0), bins.size, sampleRate.ptr)
+                            kmplayer_gst_player_copy_spectrum(
+                                handle, pinned.addressOf(0), bins.size, sampleRate.ptr, runningTimeUs.ptr, peak.ptr,
+                            )
                         }
-                        count to sampleRate.value
+                        if (count == bins.size) {
+                            PendingSpectrum(runningTimeUs.value, sampleRate.value, bins, peak.value.takeIf(Float::isFinite))
+                        } else null
                     }
-                    if (countAndRate.first > 0) {
-                        active.publish(countAndRate.second, bins.copyOf(countAndRate.first))
+                    if (sample == null || generation != spectrumGeneration.value) return@repeat
+                    if (sample.runningTimeUs < 0) active.publish(sample.sampleRate, sample.bands, sample.peak)
+                    else {
+                        // A flushing seek can reset the pipeline clock; discard earlier samples.
+                        if (pendingSpectrum.lastOrNull()?.let { it.runningTimeUs > sample.runningTimeUs } == true)
+                            pendingSpectrum.clear()
+                        pendingSpectrum.addLast(sample)
                     }
                 }
                 KMPLAYER_GST_EVENT_READY.toInt() -> {

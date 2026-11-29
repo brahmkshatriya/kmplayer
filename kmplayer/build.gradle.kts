@@ -9,7 +9,8 @@ plugins {
     id("com.vanniktech.maven.publish")
 }
 
-val androidCompileSdk = providers.gradleProperty("androidCompileSdk").get().toInt()
+val (androidCompileSdk, androidCompileSdkMinor) =
+    providers.gradleProperty("androidSdkPlatformVersion").get().split('.').map(String::toInt)
 val androidMinSdk = providers.gradleProperty("androidMinSdk").get().toInt()
 val coroutinesVersion = providers.gradleProperty("coroutinesVersion").get()
 val kotlinxBrowserVersion = providers.gradleProperty("kotlinxBrowserVersion").get()
@@ -358,7 +359,9 @@ kotlin {
 
     android {
         namespace = "dev.brahmkshatriya.kmplayer"
-        compileSdk = androidCompileSdk
+        compileSdk {
+            version = release(androidCompileSdk) { minorApiLevel = androidCompileSdkMinor }
+        }
         minSdk = androidMinSdk
         withHostTest {}
     }

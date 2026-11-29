@@ -42,8 +42,7 @@ internal actual fun openWebSpectrumReader(
             analyser.getFloatFrequencyData(spectrum)
             analyser.getFloatTimeDomainData(wave)
             val db = FloatArray(spectrum.length) { i ->
-                (spectrum.asDynamic()[i] as Number).toFloat()
-                    .takeIf { it.isFinite() }?.coerceIn(-120f, 0f) ?: -120f
+                normalizeWebMagnitudeDb((spectrum.asDynamic()[i] as Number).toFloat())
             }
             val samples = if (includeWaveform) FloatArray(wave.length) else null
             var energy = 0.0

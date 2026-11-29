@@ -15,6 +15,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.w3c.dom.HTMLMediaElement
+import kotlin.math.log10
+
+// Web Audio uses 1/N normalization and a Blackman window with mean gain 0.42.
+// A bin-centered sine therefore reads at 0.42 / 2 of its time-domain peak.
+private val webAudioFullScaleOffsetDb = 20f * log10(2f / 0.42f)
+
+internal fun normalizeWebMagnitudeDb(rawDb: Float): Float =
+    if (rawDb.isFinite()) (rawDb + webAudioFullScaleOffsetDb).coerceIn(-120f, 0f) else -120f
 
 /** Platform interop abstracts AudioContext/AnalyserNode differences in JS and Wasm. */
 internal interface WebSpectrumReader : AutoCloseable {

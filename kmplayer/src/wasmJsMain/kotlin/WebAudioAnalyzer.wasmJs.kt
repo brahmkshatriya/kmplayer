@@ -81,7 +81,7 @@ internal actual fun openWebSpectrumReader(
         override fun snapshot(includeWaveform: Boolean): KMAudioFrame {
             handle.update()
             val db = FloatArray(config.fftSize / 2) { i ->
-                handle.magnitude(i).toFloat().takeIf { it.isFinite() }?.coerceIn(-120f, 0f) ?: -120f
+                normalizeWebMagnitudeDb(handle.magnitude(i).toFloat())
             }
             val samples = if (includeWaveform) FloatArray(config.fftSize) else null
             var energy = 0.0

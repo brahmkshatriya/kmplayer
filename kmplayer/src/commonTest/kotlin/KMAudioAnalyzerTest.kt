@@ -1,5 +1,6 @@
 package dev.brahmkshatriya.kmplayer
 
+import dev.brahmkshatriya.kmplayer.internal.KMGstreamerSpectrumAnalyzer
 import dev.brahmkshatriya.kmplayer.internal.KMPcmSpectrumAnalyzer
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -21,6 +22,26 @@ class KMAudioAnalyzerTest {
         assertFalse(KMAudioAnalyzerConfig(fftSize = 500).isValid())
         assertFalse(KMAudioAnalyzerConfig(updateRateHz = 0).isValid())
         assertFalse(KMAudioAnalyzerConfig(smoothing = 1f).isValid())
+    }
+
+    @Test
+    fun gstreamerSpectrumUsesFullScaleSinusoidUnitsAndPublishesPeak() {
+        val analyzer = KMGstreamerSpectrumAnalyzer(
+            KMAudioAnalyzerConfig(fftSize = 1024, smoothing = 0f),
+        ) {}
+        try {
+            // GStreamer's Hamming-windowed reading for a bin-centered sine with peak 0.8.
+            val bins = FloatArray(512) { -120f }
+            bins[4] = -13.31f
+            analyzer.publish(48_000, bins, peak = 0.8f)
+
+            val frame = checkNotNull(analyzer.frames.value)
+            assertEquals(-1.94f, frame.magnitudesDb[4], absoluteTolerance = 0.03f)
+            assertEquals(-120f, frame.magnitudesDb[8], absoluteTolerance = 0.001f)
+            assertEquals(0.8f, frame.peak)
+        } finally {
+            analyzer.close()
+        }
     }
 
     @Test

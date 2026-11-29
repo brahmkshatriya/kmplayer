@@ -8,7 +8,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.log10
 import kotlin.math.pow
 
-/** GStreamer's spectrum plugin produces dB frequency bins directly. */
+// The spectrum plugin divides by N and uses a Hamming window with mean gain 0.54.
+// A bin-centered sine reads at 0.54 / 2 of its time-domain peak.
+private val gstFullScaleOffsetDb = 20f * log10(2f / 0.54f)
+
+/** Convert GStreamer's spectrum to the same full-scale sinusoid units as the PCM analyzer. */
 internal class KMGstreamerSpectrumAnalyzer(
     private val config: KMAudioAnalyzerConfig,
     private val onClose: () -> Unit,
@@ -19,17 +23,21 @@ internal class KMGstreamerSpectrumAnalyzer(
     private val previous = FloatArray(config.fftSize / 2)
     private var closed = false
 
-    internal fun publish(sampleRateHz: Int, rawDb: FloatArray) {
+    internal fun publish(sampleRateHz: Int, rawDb: FloatArray, peak: Float? = null) {
         if (closed || sampleRateHz <= 0 || rawDb.size != previous.size) return
         val db = FloatArray(rawDb.size)
         for (i in rawDb.indices) {
-            val amplitude = 10f.pow(rawDb[i].coerceIn(-120f, 0f) / 20f)
+            val magnitude = rawDb[i]
+            val normalizedDb = if (magnitude.isFinite() && magnitude > -120f) {
+                (magnitude + gstFullScaleOffsetDb).coerceAtMost(0f)
+            } else -120f
+            val amplitude = 10f.pow(normalizedDb / 20f)
             val smoothed = (previous[i] * config.smoothing + amplitude * (1f - config.smoothing))
                 .coerceAtLeast(1e-6f)
             previous[i] = smoothed
             db[i] = (20f * log10(smoothed)).coerceIn(-120f, 0f)
         }
-        mutableFrames.value = KMAudioFrame(sampleRateHz, config.fftSize, db, null, null, null)
+        mutableFrames.value = KMAudioFrame(sampleRateHz, config.fftSize, db, null, null, peak)
     }
 
     internal fun clear() {

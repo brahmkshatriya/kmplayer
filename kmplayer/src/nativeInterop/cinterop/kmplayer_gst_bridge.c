@@ -7,14 +7,27 @@
 #include <string.h>
 #include <stdlib.h>
 
+#define KMPLAYER_LEVEL_HISTORY 64
+
+typedef struct {
+    GstClockTime running_time;
+    float peak;
+} kmplayer_gst_level;
+
 struct kmplayer_gst_player {
     GstElement *playbin;
     GstBus *bus;
     GstAppSink *video_sink;
     GstElement *spectrum;
+    GstElement *level;
+    kmplayer_gst_level levels[KMPLAYER_LEVEL_HISTORY];
+    guint level_count;
+    guint next_level;
     float spectrum_bands[4096];
     int spectrum_band_count;
     int spectrum_sample_rate;
+    int64_t spectrum_running_time_us;
+    float spectrum_peak;
     GstSample *last_sample;
     double speed;
 };
@@ -30,6 +43,76 @@ static int kmplayer_has_element(const char *name) {
     if (!factory) return 0;
     gst_object_unref(factory);
     return 1;
+}
+
+static GstElement *kmplayer_gst_analysis_filter(kmplayer_gst_player *player) {
+    GstElement *spectrum = gst_element_factory_make("spectrum", NULL);
+    if (!spectrum) return NULL;
+    gst_object_ref_sink(spectrum);
+    player->spectrum = spectrum;
+    g_object_set(spectrum, "post-messages", FALSE, "message-phase", FALSE, "threshold", -120, NULL);
+
+    GstElement *level = gst_element_factory_make("level", NULL);
+    if (!level) return spectrum;
+    GstElement *bin = gst_bin_new(NULL);
+    gst_bin_add_many(GST_BIN(bin), level, spectrum, NULL);
+    if (!gst_element_link(level, spectrum)) {
+        gst_object_unref(bin);
+        return spectrum;
+    }
+
+    player->level = level;
+    g_object_set(level, "post-messages", FALSE, NULL);
+    GstPad *sink = gst_element_get_static_pad(level, "sink");
+    GstPad *source = gst_element_get_static_pad(spectrum, "src");
+    gst_element_add_pad(bin, gst_ghost_pad_new("sink", sink));
+    gst_element_add_pad(bin, gst_ghost_pad_new("src", source));
+    gst_object_unref(sink);
+    gst_object_unref(source);
+    gst_object_unref(spectrum);
+    return gst_object_ref_sink(bin);
+}
+
+static void kmplayer_gst_record_level(kmplayer_gst_player *player, const GstStructure *structure) {
+    GstClockTime running_time;
+    if (!gst_structure_get_clock_time(structure, "running-time", &running_time) ||
+        !GST_CLOCK_TIME_IS_VALID(running_time)) return;
+    const GValue *value = gst_structure_get_value(structure, "peak");
+    const GValueArray *peaks = value ? g_value_get_boxed(value) : NULL;
+    if (!peaks || peaks->n_values == 0) return;
+
+    double peak_db = -INFINITY;
+    for (guint i = 0; i < peaks->n_values; i++)
+        peak_db = fmax(peak_db, g_value_get_double(&peaks->values[i]));
+
+    guint previous = (player->next_level + KMPLAYER_LEVEL_HISTORY - 1) % KMPLAYER_LEVEL_HISTORY;
+    if (player->level_count && running_time <= player->levels[previous].running_time)
+        player->level_count = 0;
+    player->levels[player->next_level] =
+        (kmplayer_gst_level){running_time, (float)fmin(1.0, pow(10.0, peak_db / 20.0))};
+    player->next_level = (player->next_level + 1) % KMPLAYER_LEVEL_HISTORY;
+    if (player->level_count < KMPLAYER_LEVEL_HISTORY) player->level_count++;
+}
+
+static float kmplayer_gst_spectrum_peak(
+    const kmplayer_gst_player *player, GstClockTime running_time, GstClockTime duration
+) {
+    // Level is upstream of spectrum, so its messages can arrive several samples ahead.
+    // Match the nearest interval and reject samples from unrelated intervals.
+    if (!GST_CLOCK_TIME_IS_VALID(running_time) || !GST_CLOCK_TIME_IS_VALID(duration)) return NAN;
+    GstClockTime closest = duration / 2;
+    float peak = NAN;
+    for (guint i = 0; i < player->level_count; i++) {
+        guint index = (player->next_level + KMPLAYER_LEVEL_HISTORY - 1 - i) % KMPLAYER_LEVEL_HISTORY;
+        kmplayer_gst_level level = player->levels[index];
+        GstClockTime distance = running_time > level.running_time
+            ? running_time - level.running_time : level.running_time - running_time;
+        if (distance < closest) {
+            closest = distance;
+            peak = level.peak;
+        }
+    }
+    return peak;
 }
 
 int kmplayer_gst_init(char *error_message, size_t error_message_size) {
@@ -66,13 +149,11 @@ kmplayer_gst_player *kmplayer_gst_player_create(int audio_only, char *error_mess
     }
     player->bus = gst_element_get_bus(player->playbin);
 
-    // Optional filter only publishes spectrum messages while analysis is enabled.
-    player->spectrum = gst_element_factory_make("spectrum", NULL);
-    if (player->spectrum) {
-        g_object_set(G_OBJECT(player->spectrum),
-            "post-messages", FALSE, "message-phase", FALSE,
-            "threshold", -120, NULL);
-        g_object_set(G_OBJECT(player->playbin), "audio-filter", player->spectrum, NULL);
+    // Optional filters only post analysis messages while an analyzer is active.
+    GstElement *analysis = kmplayer_gst_analysis_filter(player);
+    if (analysis) {
+        g_object_set(player->playbin, "audio-filter", analysis, NULL);
+        gst_object_unref(analysis);
     }
 
     if (audio_only) {
@@ -174,26 +255,38 @@ int kmplayer_gst_player_set_spectrum(kmplayer_gst_player *player, int bands, int
     if (!player || !player->spectrum) return 0;
     if (bands <= 0 || update_rate_hz <= 0) {
         g_object_set(G_OBJECT(player->spectrum), "post-messages", FALSE, NULL);
+        if (player->level) g_object_set(player->level, "post-messages", FALSE, NULL);
         player->spectrum_band_count = 0;
         return 1;
     }
     if (bands > 4096) return 0;
     player->spectrum_band_count = 0;
+    guint64 interval = GST_SECOND / update_rate_hz;
+    if (player->level)
+        g_object_set(player->level, "interval", interval, "post-messages", TRUE, NULL);
     g_object_set(G_OBJECT(player->spectrum),
         "post-messages", FALSE,
         "bands", (guint)bands,
-        "interval", (guint64)(GST_SECOND / update_rate_hz),
+        "interval", interval,
         "post-messages", TRUE, NULL);
     return 1;
 }
 
 int kmplayer_gst_player_copy_spectrum(kmplayer_gst_player *player,
-    float *bands, int capacity, int *sample_rate_hz) {
+    float *bands, int capacity, int *sample_rate_hz, int64_t *running_time_us, float *peak) {
     if (!player || !bands || capacity <= 0 || player->spectrum_band_count <= 0) return 0;
     int count = player->spectrum_band_count < capacity ? player->spectrum_band_count : capacity;
     memcpy(bands, player->spectrum_bands, (size_t)count * sizeof(float));
     if (sample_rate_hz) *sample_rate_hz = player->spectrum_sample_rate;
+    if (running_time_us) *running_time_us = player->spectrum_running_time_us;
+    if (peak) *peak = player->spectrum_peak;
     return count;
+}
+
+int64_t kmplayer_gst_player_running_time_us(kmplayer_gst_player *player) {
+    if (!player) return -1;
+    GstClockTime running_time = gst_element_get_current_running_time(player->playbin);
+    return GST_CLOCK_TIME_IS_VALID(running_time) ? (int64_t)(running_time / GST_USECOND) : -1;
 }
 
 int kmplayer_gst_player_set_speed(kmplayer_gst_player *player, double speed) {
@@ -410,13 +503,15 @@ int kmplayer_gst_player_poll_event(
     kmplayer_gst_player *player,
     char *message,
     size_t message_size,
-    int *value
+    int *value,
+    unsigned int timeout_ms
 ) {
     if (!player || !player->bus) return KMPLAYER_GST_EVENT_NONE;
     if (value) *value = 0;
 
-    GstMessage *event = gst_bus_pop_filtered(
+    GstMessage *event = gst_bus_timed_pop_filtered(
         player->bus,
+        (GstClockTime)timeout_ms * GST_MSECOND,
         GST_MESSAGE_ERROR |
         GST_MESSAGE_EOS |
         GST_MESSAGE_ASYNC_DONE |
@@ -466,6 +561,11 @@ int kmplayer_gst_player_poll_event(
         case GST_MESSAGE_ELEMENT: {
             if (!player->spectrum) break;
             const GstStructure *structure = gst_message_get_structure(event);
+            if (player->level && GST_MESSAGE_SRC(event) == GST_OBJECT(player->level)) {
+                if (structure && gst_structure_has_name(structure, "level"))
+                    kmplayer_gst_record_level(player, structure);
+                break;
+            }
             if (!structure || !gst_structure_has_name(structure, "spectrum")) break;
             const GValue *magnitudes = gst_structure_get_value(structure, "magnitude");
             if (!magnitudes || !GST_VALUE_HOLDS_LIST(magnitudes)) break;
@@ -486,6 +586,13 @@ int kmplayer_gst_player_poll_event(
             }
             player->spectrum_band_count = (int)count;
             player->spectrum_sample_rate = rate;
+            GstClockTime running_time = GST_CLOCK_TIME_NONE;
+            GstClockTime duration = GST_CLOCK_TIME_NONE;
+            gst_structure_get_clock_time(structure, "running-time", &running_time);
+            gst_structure_get_clock_time(structure, "duration", &duration);
+            player->spectrum_running_time_us = GST_CLOCK_TIME_IS_VALID(running_time)
+                ? (int64_t)(running_time / GST_USECOND) : -1;
+            player->spectrum_peak = kmplayer_gst_spectrum_peak(player, running_time, duration);
             result = KMPLAYER_GST_EVENT_SPECTRUM;
             break;
         }

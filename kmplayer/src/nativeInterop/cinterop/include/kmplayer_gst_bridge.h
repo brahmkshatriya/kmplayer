@@ -36,7 +36,9 @@ int kmplayer_gst_player_set_muted(kmplayer_gst_player *player, int muted);
 int kmplayer_gst_player_set_speed(kmplayer_gst_player *player, double speed);
 int kmplayer_gst_player_set_video_enabled(kmplayer_gst_player *player, int enabled);
 int kmplayer_gst_player_set_spectrum(kmplayer_gst_player *player, int bands, int update_rate_hz);
-int kmplayer_gst_player_copy_spectrum(kmplayer_gst_player *player, float *bands, int capacity, int *sample_rate_hz);
+int kmplayer_gst_player_copy_spectrum(kmplayer_gst_player *player, float *bands, int capacity,
+    int *sample_rate_hz, int64_t *running_time_us, float *peak);
+int64_t kmplayer_gst_player_running_time_us(kmplayer_gst_player *player);
 
 int64_t kmplayer_gst_player_position_ms(kmplayer_gst_player *player);
 int64_t kmplayer_gst_player_duration_ms(kmplayer_gst_player *player);
@@ -56,7 +58,8 @@ int kmplayer_gst_player_poll_event(
     kmplayer_gst_player *player,
     char *message,
     size_t message_size,
-    int *value
+    int *value,
+    unsigned int timeout_ms
 );
 
 #ifdef __cplusplus
