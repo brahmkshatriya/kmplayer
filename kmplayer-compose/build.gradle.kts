@@ -21,13 +21,16 @@ val (androidCompileSdk, androidCompileSdkMinor) =
     providers.gradleProperty("androidSdkPlatformVersion").get().split('.').map(String::toInt)
 val androidMinSdk = providers.gradleProperty("androidMinSdk").get().toInt()
 val media3Version = providers.gradleProperty("media3Version").get()
+val applePublication = providers.gradleProperty("kmplayer.applePublication").orNull == "true"
 
 kotlin {
     explicitApi()
 
-    linuxX64()
-    linuxArm64()
-    mingwX64()
+    if (!applePublication) {
+        linuxX64()
+        linuxArm64()
+        mingwX64()
+    }
     macosX64()
     macosArm64()
     iosArm64()
@@ -105,8 +108,10 @@ kotlin {
         jsMain { kotlin.srcDir("src/webMain/kotlin") }
         wasmJsMain { kotlin.srcDir("src/webMain/kotlin") }
         // The video surfaces use interop APIs from the target KLIBs.
-        linuxX64Main { kotlin.srcDir("src/linuxInterop/kotlin") }
-        linuxArm64Main { kotlin.srcDir("src/linuxInterop/kotlin") }
+        if (!applePublication) {
+            linuxX64Main { kotlin.srcDir("src/linuxInterop/kotlin") }
+            linuxArm64Main { kotlin.srcDir("src/linuxInterop/kotlin") }
+        }
         macosX64Main { kotlin.srcDir("src/macosInterop/kotlin") }
         macosArm64Main { kotlin.srcDir("src/macosInterop/kotlin") }
     }

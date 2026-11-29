@@ -300,7 +300,7 @@ jobs:
             export KMPLAYER_JVM_NATIVE_DIR="$GITHUB_WORKSPACE/build/jvm-native"
             set -- -Pkmplayer.requireAllJvmNatives=true
           elif [[ "$TARGET_ID" == macos-* || "$TARGET_ID" == ios-* ]]; then
-            set -- -Pkotlin.native.enableKlibsCrossCompilation=false
+            set -- -Pkmplayer.applePublication=true
           else
             set --
           fi

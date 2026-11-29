@@ -16,6 +16,7 @@ val coroutinesVersion = providers.gradleProperty("coroutinesVersion").get()
 val kotlinxBrowserVersion = providers.gradleProperty("kotlinxBrowserVersion").get()
 val media3Version = providers.gradleProperty("media3Version").get()
 val hlsJsVersion = providers.gradleProperty("hlsJsVersion").get()
+val applePublication = providers.gradleProperty("kmplayer.applePublication").orNull == "true"
 
 val gstBridgeSources = files(
     "src/nativeInterop/cinterop/kmplayer_gst_bridge.c",
@@ -334,13 +335,16 @@ private fun KotlinNativeTarget.configureGStreamerInterop() {
 kotlin {
     explicitApi()
 
-    linuxX64 {
-        configureGStreamerInterop()
-        configureNativeLibraryDirs()
-    }
-    linuxArm64 {
-        configureGStreamerInterop()
-        configureNativeLibraryDirs()
+    if (!applePublication) {
+        linuxX64 {
+            configureGStreamerInterop()
+            configureNativeLibraryDirs()
+        }
+        linuxArm64 {
+            configureGStreamerInterop()
+            configureNativeLibraryDirs()
+        }
+        mingwX64 { configureMediaFoundationInterop() }
     }
     jvm { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
     macosX64()
@@ -348,7 +352,6 @@ kotlin {
     iosArm64()
     iosSimulatorArm64()
     iosX64()
-    mingwX64 { configureMediaFoundationInterop() }
 
     js {
         browser()
@@ -403,8 +406,11 @@ kotlin {
             }
         }
 
-        linuxX64Main { kotlin.srcDir("src/linuxMain/kotlin"); dependencies { implementation("io.ktor:ktor-client-curl:3.6.0") } }
-        linuxArm64Main { kotlin.srcDir("src/linuxMain/kotlin"); dependencies { implementation("io.ktor:ktor-client-curl:3.6.0") } }
+        if (!applePublication) {
+            linuxX64Main { kotlin.srcDir("src/linuxMain/kotlin"); dependencies { implementation("io.ktor:ktor-client-curl:3.6.0") } }
+            linuxArm64Main { kotlin.srcDir("src/linuxMain/kotlin"); dependencies { implementation("io.ktor:ktor-client-curl:3.6.0") } }
+            mingwX64Main.dependencies { implementation("io.ktor:ktor-client-winhttp:3.6.0") }
+        }
         macosX64Main { kotlin.srcDir("src/macosMain/kotlin"); dependencies { implementation("io.ktor:ktor-client-darwin:3.6.0") } }
         macosArm64Main { kotlin.srcDir("src/macosMain/kotlin"); dependencies { implementation("io.ktor:ktor-client-darwin:3.6.0") } }
         val iosMain by creating {
@@ -419,7 +425,6 @@ kotlin {
             implementation("net.java.dev.jna:jna:5.19.1")
             implementation("io.ktor:ktor-client-java:3.6.0")
         }
-        mingwX64Main.dependencies { implementation("io.ktor:ktor-client-winhttp:3.6.0") }
 
     }
 }
