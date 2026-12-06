@@ -67,4 +67,28 @@ class KMAudioAnalyzerTest {
             analyzer.close()
         }
     }
+
+    @Test
+    fun pcmAnalyzerMatchesGStreamerWindowAndAveragesInDecibels() = runTest {
+        val config = KMAudioAnalyzerConfig(fftSize = 256, updateRateHz = 16, smoothing = 0f, includeWaveform = true)
+        val analyzer = KMPcmSpectrumAnalyzer(config, matchGStreamer = true) {}
+        try {
+            // GStreamer transforms two 254-sample windows in this 512-sample interval.
+            val samples = FloatArray(512) { index ->
+                val gain = if (index < 254) 0.8 else 0.2
+                (gain * sin(2.0 * PI * 4 * index / 254)).toFloat()
+            }
+            analyzer.offer(samples, 8192)
+            val frame = withContext(Dispatchers.Default) {
+                withTimeout(4000) { analyzer.frames.filterNotNull().first() }
+            }
+            assertEquals(-7.99f, frame.magnitudesDb[4], absoluteTolerance = 0.02f)
+            assertEquals(-15.34f, frame.magnitudesDb[5], absoluteTolerance = 0.02f)
+            assertTrue(frame.magnitudesDb[22] < -100f)
+            assertEquals(0.8f, checkNotNull(frame.peak), absoluteTolerance = 0.001f)
+            assertEquals(config.fftSize, frame.waveform?.size)
+        } finally {
+            analyzer.close()
+        }
+    }
 }

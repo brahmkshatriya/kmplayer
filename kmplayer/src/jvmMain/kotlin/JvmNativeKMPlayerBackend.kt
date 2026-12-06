@@ -255,7 +255,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
         if (analyzer != null) return@action failure("audio-analyzer-active", "Close the existing analyzer first")
         if (bridge.player_set_audio_analysis(handle!!, 1) == 0) return@action failure("audio-analysis-unavailable",
             "Decoded audio analysis is unavailable on this $kind player")
-        val created = KMPcmSpectrumAnalyzer(config) {
+        val created = KMPcmSpectrumAnalyzer(config, matchGStreamer = kind == KMBackendKind.MediaFoundation) {
             if (!closed.get()) execute {
                 handle?.let { bridge.player_set_audio_analysis(it, 0) }
                 analyzer = null

@@ -392,10 +392,10 @@ int kmplayer_mf_player_load(kmplayer_mf_player *player, const char *uri_utf8, in
 
     BSTR source = SysAllocStringLen(uri.data(), static_cast<UINT>(uri.size()));
     if (!source) return 0;
-    HRESULT hr = player->engine->SetSource(source);
+    if (player->audio_tap) player->audio_tap->reset();
+    // SetSource starts loading asynchronously and reports completion through the engine callback.
+    const HRESULT hr = player->engine->SetSource(source);
     SysFreeString(source);
-    if (FAILED(hr)) return 0;
-    hr = player->engine->Load();
     return SUCCEEDED(hr) ? 1 : 0;
 }
 
@@ -417,6 +417,7 @@ int kmplayer_mf_player_stop(kmplayer_mf_player *player) {
 
 int kmplayer_mf_player_seek_ms(kmplayer_mf_player *player, int64_t position_ms) {
     if (!player || !player->engine) return 0;
+    if (player->audio_tap) player->audio_tap->reset();
     if (position_ms < 0) position_ms = 0;
     return SUCCEEDED(player->engine->SetCurrentTime(static_cast<double>(position_ms) / 1000.0)) ? 1 : 0;
 }
@@ -445,8 +446,8 @@ int kmplayer_mf_player_set_audio_analysis(kmplayer_mf_player *player, int enable
 
 int kmplayer_mf_player_copy_audio_samples(kmplayer_mf_player *player,
     float *samples, int capacity, int *sample_rate_hz) {
-    if (!player || !player->audio_tap) return 0;
-    return player->audio_tap->copy(samples, capacity, sample_rate_hz);
+    if (!player || !player->engine || !player->audio_tap) return 0;
+    return player->audio_tap->copy(samples, capacity, sample_rate_hz, player->engine->GetCurrentTime());
 }
 
 int64_t kmplayer_mf_player_position_ms(kmplayer_mf_player *player) {

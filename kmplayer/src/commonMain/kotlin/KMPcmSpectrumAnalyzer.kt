@@ -15,13 +15,14 @@ import kotlin.concurrent.Volatile
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.ln
-import kotlin.math.sin
+import kotlin.math.log10
+import kotlin.math.pow
 import kotlin.math.sqrt
 
 /** Receives small PCM chunks; FFT work runs on a separate, conflated worker. */
 internal class KMPcmSpectrumAnalyzer(
     private val config: KMAudioAnalyzerConfig,
+    private val matchGStreamer: Boolean = false,
     private val onClose: () -> Unit,
 ) : KMAudioAnalyzer {
     private val mutableFrames = MutableStateFlow<KMAudioFrame?>(null)
@@ -34,10 +35,26 @@ internal class KMPcmSpectrumAnalyzer(
     private var observedGeneration = -1
     private var rate = 0
     private val window = FloatArray(config.fftSize)
+    // GStreamer includes the Nyquist bin, so N = 2 * (bands - 1).
+    private val fftSize = if (matchGStreamer) config.fftSize - 2 else config.fftSize
+    private val fft = KMRealFft(fftSize)
+    private val weights = DoubleArray(fftSize) { index ->
+        if (matchGStreamer) 0.53836 - 0.46164 * cos(2.0 * PI * index / fftSize)
+        else 0.5 - 0.5 * cos(2.0 * PI * index / (fftSize - 1))
+    }
+    private val input = DoubleArray(fftSize)
+    private val magnitudes = FloatArray(config.fftSize / 2)
+    private val accumulatedDb = FloatArray(magnitudes.size)
+    private val intervalNanos = 1_000_000_000L / config.updateRateHz
+    private var intervalSamples = 0
+    private var intervalRemainder = 0L
+    private var intervalError = 0L
+    private var intervalFfts = 0
+    private var intervalPeak = 0f
     private var nextSample = 0
     private var filled = 0
     private var sinceFrame = 0
-    private var previous = FloatArray(config.fftSize / 2)
+    private val previous = FloatArray(magnitudes.size)
 
     init {
         scope.launch {
@@ -75,29 +92,74 @@ internal class KMPcmSpectrumAnalyzer(
             nextSample = 0
             filled = 0
             sinceFrame = 0
+            window.fill(0f)
+            accumulatedDb.fill(0f)
+            intervalSamples = (intervalNanos * rate / 1_000_000_000L).toInt().coerceAtLeast(1)
+            intervalRemainder = intervalNanos * rate % 1_000_000_000L
+            intervalError = 0
+            intervalFfts = 0
+            intervalPeak = 0f
             previous.fill(0f)
             mutableFrames.value = null
         }
         val hop = (sampleRate / config.updateRateHz).coerceAtLeast(1)
         for (value in chunk.samples) {
             if (stopped || chunk.generation != generation) return
-            window[nextSample] = value.coerceIn(-1f, 1f)
+            val sample = value.coerceIn(-1f, 1f)
+            window[nextSample] = sample
             nextSample = (nextSample + 1) % window.size
             if (filled < window.size) filled++
             sinceFrame++
-            if (filled == window.size && sinceFrame >= hop) {
+            val frame = if (matchGStreamer) {
+                collectInterval(sample)
+            } else if (filled == window.size && sinceFrame >= hop) {
                 sinceFrame = 0
-                val frame = analyzeWindow()
+                transformWindow()
+                makeFrame()
+            } else null
+            if (frame != null) {
                 if (stopped || chunk.generation != generation) return
                 mutableFrames.value = frame
             }
         }
     }
 
-    private fun analyzeWindow(): KMAudioFrame {
+    private fun collectInterval(sample: Float): KMAudioFrame? {
+        intervalPeak = maxOf(intervalPeak, abs(sample))
+        val intervalComplete = sinceFrame == intervalSamples
+        // GStreamer averages the dB readings of full FFTs within each interval.
+        // A shorter interval uses the latest window even if it overlaps the previous one.
+        if (sinceFrame % fftSize == 0 || (intervalComplete && intervalFfts == 0)) {
+            transformWindow()
+            for (bin in accumulatedDb.indices) {
+                accumulatedDb[bin] += amplitudeDb(magnitudes[bin] / fftSize)
+            }
+            intervalFfts++
+        }
+        if (!intervalComplete) return null
+        val frame = makeFrame()
+        sinceFrame = 0
+        intervalFfts = 0
+        intervalPeak = 0f
+        accumulatedDb.fill(0f)
+        intervalSamples = (intervalNanos * rate / 1_000_000_000L).toInt().coerceAtLeast(1)
+        if (intervalError >= 1_000_000_000L) {
+            intervalError -= 1_000_000_000L
+            intervalSamples++
+        }
+        intervalError += intervalRemainder
+        return frame
+    }
+
+    private fun transformWindow() {
+        for (index in input.indices) {
+            input[index] = window[(nextSample + window.size - fftSize + index) % window.size] * weights[index]
+        }
+        fft.magnitudes(input, magnitudes)
+    }
+
+    private fun makeFrame(): KMAudioFrame {
         val size = window.size
-        val real = DoubleArray(size)
-        val imaginary = DoubleArray(size)
         var energy = 0.0
         var peak = 0f
         val waveform = if (config.includeWaveform) FloatArray(size) else null
@@ -106,58 +168,21 @@ internal class KMPcmSpectrumAnalyzer(
             waveform?.set(i, sample)
             energy += sample * sample
             peak = maxOf(peak, abs(sample))
-            real[i] = sample * (0.5 - 0.5 * cos(2.0 * PI * i / (size - 1)))
-        }
-        // In-place radix-2 Cooley-Tukey FFT.
-        var j = 0
-        for (i in 1 until size) {
-            var bit = size shr 1
-            while (j and bit != 0) {
-                j = j xor bit
-                bit = bit shr 1
-            }
-            j = j xor bit
-            if (i < j) {
-                val tmp = real[i]
-                real[i] = real[j]
-                real[j] = tmp
-            }
-        }
-        var length = 2
-        while (length <= size) {
-            val angle = -2.0 * PI / length
-            val stepReal = cos(angle)
-            val stepImaginary = sin(angle)
-            for (start in 0 until size step length) {
-                var wr = 1.0
-                var wi = 0.0
-                for (k in 0 until length / 2) {
-                    val a = start + k
-                    val b = a + length / 2
-                    val tr = wr * real[b] - wi * imaginary[b]
-                    val ti = wr * imaginary[b] + wi * real[b]
-                    real[b] = real[a] - tr
-                    imaginary[b] = imaginary[a] - ti
-                    real[a] += tr
-                    imaginary[a] += ti
-                    val nextWr = wr * stepReal - wi * stepImaginary
-                    wi = wr * stepImaginary + wi * stepReal
-                    wr = nextWr
-                }
-            }
-            length = length shl 1
         }
         val magnitudesDb = FloatArray(size / 2)
         for (bin in magnitudesDb.indices) {
-            val magnitude = (2.0 / (size * 0.5)) * sqrt(real[bin] * real[bin] + imaginary[bin] * imaginary[bin])
-            val smooth = previous[bin] * config.smoothing + magnitude.toFloat() * (1f - config.smoothing)
+            val magnitude = if (matchGStreamer) {
+                10f.pow(normalizeGStreamerMagnitudeDb(accumulatedDb[bin] / intervalFfts) / 20f)
+            } else magnitudes[bin] * (4f / size)
+            val smooth = previous[bin] * config.smoothing + magnitude * (1f - config.smoothing)
             previous[bin] = smooth
-            magnitudesDb[bin] = (20.0 * ln(smooth.coerceAtLeast(1e-6f).toDouble()) / ln(10.0))
-                .toFloat().coerceIn(-120f, 0f)
+            magnitudesDb[bin] = amplitudeDb(smooth).coerceAtMost(0f)
         }
         return KMAudioFrame(rate, size, magnitudesDb, waveform,
-            sqrt(energy / size).toFloat().coerceIn(0f, 1f), peak)
+            sqrt(energy / size).toFloat().coerceIn(0f, 1f), if (matchGStreamer) intervalPeak else peak)
     }
+
+    private fun amplitudeDb(amplitude: Float): Float = 20f * log10(amplitude.coerceAtLeast(1e-6f))
 
     override fun close() {
         if (stopped) return

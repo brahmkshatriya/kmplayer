@@ -3,6 +3,7 @@
 package dev.brahmkshatriya.kmplayer.internal
 
 import cnames.structs.kmplayer_gst_player
+import dev.brahmkshatriya.kmplayer.GStreamerMaxVolume
 import dev.brahmkshatriya.kmplayer.KMBackendKind
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzer
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzerConfig
@@ -207,7 +208,8 @@ internal class GStreamerKMPlayerBackend(
     }
 
     override fun setVolume(volume: Double): KMResult<Unit> {
-        if (!volume.isFinite() || volume !in 0.0..100.0) return failure("invalid-volume", "volume must be between 0 and 100")
+        if (!volume.isFinite() || volume !in 0.0..GStreamerMaxVolume)
+            return failure("invalid-volume", "volume must be between 0 and ${GStreamerMaxVolume.toInt()}")
         return nativeAction("gstreamer-volume") {
             kmplayer_gst_player_set_volume(handle, volume / 100.0)
         }.also { result ->

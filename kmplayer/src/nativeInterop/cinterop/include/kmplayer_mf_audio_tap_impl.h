@@ -38,15 +38,27 @@ public:
     void enable(bool enabled) {
         EnterCriticalSection(&lock_);
         enabled_ = enabled;
-        read_ = write_ = 0;
+        clear_samples();
         LeaveCriticalSection(&lock_);
     }
 
-    int copy(float *destination, int capacity, int *sample_rate_hz) {
+    void reset() {
+        EnterCriticalSection(&lock_);
+        clear_samples();
+        LeaveCriticalSection(&lock_);
+    }
+
+    int copy(float *destination, int capacity, int *sample_rate_hz, double playback_time) {
         if (!destination || capacity <= 0) return 0;
         EnterCriticalSection(&lock_);
         const unsigned int available = write_ - read_;
-        const unsigned int count = std::min<unsigned int>(available, static_cast<unsigned int>(capacity));
+        unsigned int count = std::min<unsigned int>(available, static_cast<unsigned int>(capacity));
+        // The transform receives samples ahead of the audio renderer. Publish only
+        // the portion the media engine's playback clock has reached.
+        if (count && std::isfinite(buffered_until_) && std::isfinite(playback_time) && playback_time >= 0.0) {
+            const double due = available + std::floor((playback_time - buffered_until_) * sample_rate_ + 0.5);
+            count = static_cast<unsigned int>(std::max(0.0, std::min(static_cast<double>(count), due)));
+        }
         for (unsigned int i = 0; i < count; ++i)
             destination[i] = samples_[(read_ + i) % kCapacity];
         read_ += count;
@@ -185,11 +197,7 @@ public:
         if (message == MFT_MESSAGE_COMMAND_FLUSH || message == MFT_MESSAGE_NOTIFY_END_STREAMING) {
             if (pending_) { pending_->Release(); pending_ = nullptr; }
         }
-        if (message == MFT_MESSAGE_COMMAND_FLUSH) {
-            EnterCriticalSection(&lock_);
-            read_ = write_ = 0;
-            LeaveCriticalSection(&lock_);
-        }
+        if (message == MFT_MESSAGE_COMMAND_FLUSH) reset();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE ProcessInput(DWORD id, IMFSample *sample, DWORD flags) override {
@@ -225,10 +233,16 @@ private:
     float samples_[kCapacity] = {};
     unsigned int read_ = 0;
     unsigned int write_ = 0;
+    double buffered_until_ = NAN;
     UINT32 sample_rate_ = 0;
     UINT32 channels_ = 0;
     UINT32 bits_ = 0;
     bool floating_ = false;
+
+    void clear_samples() {
+        read_ = write_ = 0;
+        buffered_until_ = NAN;
+    }
 
     static void replace(IMFMediaType *&slot, IMFMediaType *value) {
         if (value) value->AddRef();
@@ -282,24 +296,33 @@ private:
         sample_rate_ = rate;
         bits_ = bits;
         floating_ = IsEqualGUID(subtype, MFAudioFormat_Float);
-        read_ = write_ = 0;
+        clear_samples();
         LeaveCriticalSection(&lock_);
     }
     void capture(IMFSample *sample) {
         EnterCriticalSection(&lock_);
-        const bool active = enabled_ && channels_ > 0 && channels_ <= 8 && sample_rate_ > 0 &&
-            ((floating_ && bits_ == 32) || (!floating_ && bits_ == 16));
+        const bool enabled = enabled_;
         LeaveCriticalSection(&lock_);
-        if (!active) return;
+        if (!enabled) return;
         IMFMediaBuffer *buffer = nullptr;
         if (FAILED(sample->ConvertToContiguousBuffer(&buffer)) || !buffer) return;
+        LONGLONG timestamp = 0;
+        const bool timed = SUCCEEDED(sample->GetSampleTime(&timestamp));
         BYTE *bytes = nullptr;
         DWORD length = 0;
         if (SUCCEEDED(buffer->Lock(&bytes, nullptr, &length))) {
             EnterCriticalSection(&lock_);
-            if (enabled_) {
+            if (enabled_ && channels_ > 0 && channels_ <= 8 && sample_rate_ > 0 &&
+                ((floating_ && bits_ == 32) || (!floating_ && bits_ == 16))) {
                 const DWORD sample_bytes = bits_ / 8;
                 const DWORD frames = length / (sample_bytes * channels_);
+                if (timed) {
+                    const double start = timestamp / 1e7;
+                    if (std::isfinite(buffered_until_) && std::abs(start - buffered_until_) > 0.01)
+                        clear_samples();
+                    buffered_until_ = start;
+                }
+                buffered_until_ += static_cast<double>(frames) / sample_rate_;
                 for (DWORD i = 0; i < frames; ++i) {
                     float mono = 0.0f;
                     for (DWORD channel = 0; channel < channels_; ++channel) {

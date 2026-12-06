@@ -12,6 +12,11 @@ import kotlin.math.pow
 // A bin-centered sine reads at 0.54 / 2 of its time-domain peak.
 private val gstFullScaleOffsetDb = 20f * log10(2f / 0.54f)
 
+internal fun normalizeGStreamerMagnitudeDb(magnitude: Float): Float =
+    if (magnitude.isFinite() && magnitude > -120f) {
+        (magnitude + gstFullScaleOffsetDb).coerceAtMost(0f)
+    } else -120f
+
 /** Convert GStreamer's spectrum to the same full-scale sinusoid units as the PCM analyzer. */
 internal class KMGstreamerSpectrumAnalyzer(
     private val config: KMAudioAnalyzerConfig,
@@ -27,10 +32,7 @@ internal class KMGstreamerSpectrumAnalyzer(
         if (closed || sampleRateHz <= 0 || rawDb.size != previous.size) return
         val db = FloatArray(rawDb.size)
         for (i in rawDb.indices) {
-            val magnitude = rawDb[i]
-            val normalizedDb = if (magnitude.isFinite() && magnitude > -120f) {
-                (magnitude + gstFullScaleOffsetDb).coerceAtMost(0f)
-            } else -120f
+            val normalizedDb = normalizeGStreamerMagnitudeDb(rawDb[i])
             val amplitude = 10f.pow(normalizedDb / 20f)
             val smoothed = (previous[i] * config.smoothing + amplitude * (1f - config.smoothing))
                 .coerceAtLeast(1e-6f)

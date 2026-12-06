@@ -96,7 +96,7 @@ internal class MediaFoundationKMPlayerBackend(
         if (kmplayer_mf_player_set_audio_analysis(handle, 1) == 0) {
             return failure("audio-analysis-unavailable", "Media Foundation could not install an audio sample tap")
         }
-        val created = KMPcmSpectrumAnalyzer(config) {
+        val created = KMPcmSpectrumAnalyzer(config, matchGStreamer = true) {
             if (!closed) kmplayer_mf_player_set_audio_analysis(handle, 0)
             analyzer = null
         }

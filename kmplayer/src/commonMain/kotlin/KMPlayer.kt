@@ -34,6 +34,8 @@ public enum class KMBackendKind {
     HtmlMedia,
 }
 
+internal const val GStreamerMaxVolume = 150.0
+
 public enum class KMMediaSourceType {
     Auto,
     Hls,
@@ -185,7 +187,7 @@ public class KMPlayer internal constructor(
     private var videoSurfaceCount: Int = 0
 
     /**
-     * Player volume in the 0..100 range.
+     * Player volume as a percentage. GStreamer also supports amplification up to 150%.
      *
      * Property assignment is the convenient API and throws if the platform rejects the change.
      * Use [setVolume] when explicit [KMResult] handling is preferred.
