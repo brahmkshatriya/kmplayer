@@ -12,6 +12,7 @@ import dev.brahmkshatriya.kmplayer.KMPlayerCapabilities
 import dev.brahmkshatriya.kmplayer.KMPlayerConfig
 import dev.brahmkshatriya.kmplayer.KMPlayerError
 import dev.brahmkshatriya.kmplayer.KMPlayerEvent
+import dev.brahmkshatriya.kmplayer.KMPlayerMaxVolume
 import dev.brahmkshatriya.kmplayer.KMPlayerState
 import dev.brahmkshatriya.kmplayer.KMResult
 import dev.brahmkshatriya.kmplayer.KMVideoScale
@@ -163,10 +164,13 @@ internal class MediaFoundationKMPlayerBackend(
         analyzer?.reset()
         val ok = kmplayer_mf_player_load(handle, source.uri.cstr.ptr, if (playWhenReady) 1 else 0)
         if (ok == 0) return@memScoped failure("media-foundation-load", "Media Foundation rejected the media source")
+        val previous = mutableState.value
         mutableState.value = KMPlayerState(
             mediaStatus = KMMediaStatus.Opening,
             playWhenReady = playWhenReady,
             isBuffering = true,
+            volume = previous.volume,
+            muted = previous.muted,
             uri = source.uri,
         )
         KMResult.Success(Unit)
@@ -206,8 +210,8 @@ internal class MediaFoundationKMPlayerBackend(
     }
 
     override fun setVolume(volume: Double): KMResult<Unit> {
-        if (!volume.isFinite() || volume !in 0.0..100.0) {
-            return failure("invalid-volume", "volume must be between 0 and 100")
+        if (!volume.isFinite() || volume !in 0.0..KMPlayerMaxVolume) {
+            return failure("invalid-volume", "volume must be between 0 and ${KMPlayerMaxVolume.toInt()}")
         }
         return nativeAction("media-foundation-volume") {
             kmplayer_mf_player_set_volume(handle, volume / 100.0)

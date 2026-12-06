@@ -8,13 +8,14 @@
 #include <objbase.h>
 #include <oleauto.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
 #include <string>
-#include <algorithm>
 
 static const GUID KM_CLSID_MFMediaEngineClassFactory =
     {0xb44392da, 0x499b, 0x446b, {0xa4, 0xcb, 0x00, 0x5f, 0xea, 0xd0, 0xe6, 0xd5}};
@@ -88,6 +89,8 @@ struct kmplayer_mf_player {
     volatile LONG last_error = 0;
     bool mf_started = false;
     CO_MTA_USAGE_COOKIE mta_cookie = nullptr;
+    double volume = 1.0;
+    bool muted = false;
 };
 
 static void km_copy_message(char *destination, size_t size, const char *source) {
@@ -422,15 +425,24 @@ int kmplayer_mf_player_seek_ms(kmplayer_mf_player *player, int64_t position_ms) 
     return SUCCEEDED(player->engine->SetCurrentTime(static_cast<double>(position_ms) / 1000.0)) ? 1 : 0;
 }
 
-int kmplayer_mf_player_set_volume(kmplayer_mf_player *player, double volume_0_to_1) {
-    if (!player || !player->engine || !std::isfinite(volume_0_to_1)) return 0;
-    if (volume_0_to_1 < 0.0) volume_0_to_1 = 0.0;
-    if (volume_0_to_1 > 1.0) volume_0_to_1 = 1.0;
-    return SUCCEEDED(player->engine->SetVolume(volume_0_to_1)) ? 1 : 0;
+static void km_apply_volume(kmplayer_mf_player *player) {
+    if (!player || !player->audio_tap) return;
+    const float gain = (player->muted || player->volume <= 1.0) ? 1.0f : static_cast<float>(player->volume);
+    player->audio_tap->set_gain(gain);
+}
+
+int kmplayer_mf_player_set_volume(kmplayer_mf_player *player, double volume) {
+    if (!player || !player->engine || !std::isfinite(volume) || volume < 0.0 || volume > 10.0) return 0;
+    player->volume = volume;
+    km_apply_volume(player);
+    return SUCCEEDED(player->engine->SetVolume(std::min(1.0, volume))) ? 1 : 0;
 }
 
 int kmplayer_mf_player_set_muted(kmplayer_mf_player *player, int muted) {
-    return player && player->engine && SUCCEEDED(player->engine->SetMuted(muted ? TRUE : FALSE)) ? 1 : 0;
+    if (!player || !player->engine) return 0;
+    player->muted = muted != 0;
+    km_apply_volume(player);
+    return SUCCEEDED(player->engine->SetMuted(player->muted ? TRUE : FALSE)) ? 1 : 0;
 }
 
 int kmplayer_mf_player_set_speed(kmplayer_mf_player *player, double speed) {

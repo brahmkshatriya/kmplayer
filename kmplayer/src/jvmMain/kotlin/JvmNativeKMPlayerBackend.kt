@@ -195,7 +195,9 @@ internal class JvmNativeKMPlayerBackend private constructor(
     }
 
     override fun setVolume(volume: Double): KMResult<Unit> = action {
-        if (!volume.isFinite() || volume !in 0.0..100.0) return@action failure("invalid-volume", "volume must be between 0 and 100")
+        if (!volume.isFinite() || volume !in 0.0..KMPlayerMaxVolume) {
+            return@action failure("invalid-volume", "volume must be between 0 and ${KMPlayerMaxVolume.toInt()}")
+        }
         val result = result(bridge.player_set_volume(handle!!, volume / 100.0), "volume")
         if (result is KMResult.Success) mutableState.update { it.copy(volume = volume) }
         result
@@ -255,7 +257,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
         if (analyzer != null) return@action failure("audio-analyzer-active", "Close the existing analyzer first")
         if (bridge.player_set_audio_analysis(handle!!, 1) == 0) return@action failure("audio-analysis-unavailable",
             "Decoded audio analysis is unavailable on this $kind player")
-        val created = KMPcmSpectrumAnalyzer(config, matchGStreamer = kind == KMBackendKind.MediaFoundation) {
+        val created = KMPcmSpectrumAnalyzer(config, matchGStreamer = true) {
             if (!closed.get()) execute {
                 handle?.let { bridge.player_set_audio_analysis(it, 0) }
                 analyzer = null

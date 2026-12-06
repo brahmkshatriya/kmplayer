@@ -11,6 +11,7 @@ import dev.brahmkshatriya.kmplayer.KMPlayerCapabilities
 import dev.brahmkshatriya.kmplayer.KMPlayerConfig
 import dev.brahmkshatriya.kmplayer.KMPlayerError
 import dev.brahmkshatriya.kmplayer.KMPlayerEvent
+import dev.brahmkshatriya.kmplayer.KMPlayerMaxVolume
 import dev.brahmkshatriya.kmplayer.KMPlayerState
 import dev.brahmkshatriya.kmplayer.KMResult
 import kotlinx.browser.document
@@ -42,17 +43,27 @@ internal class WebKMPlayerBackend internal constructor(
     private var currentSource: KMMediaSource? = null
     private var videoEnabled: Boolean = initialVideoEnabled
     private var pendingSeekSeconds: Double? = null
+    private var requestedVolume: Double = 100.0
+    private var muted: Boolean = false
+    private var webAudioAttached: Boolean = false
     private var closed = false
     private var analyzer: WebAudioAnalyzer? = null
+
+    private fun effectiveGain(): Double = if (muted) 0.0 else requestedVolume / 100.0
 
     override fun createAudioAnalyzer(config: KMAudioAnalyzerConfig): KMResult<KMAudioAnalyzer> {
         if (closed) return fail("released", "KMPlayer has been released")
         if (analyzer != null) return fail("audio-analyzer-active", "Close the existing analyzer first")
         // Web Audio cannot inspect cross-origin media fetched without CORS.
-        // Opt in only when a consumer requests analysis, before its next load.
+        // Opt in only when a consumer requests analysis or >100% gain, before its next load.
         if (!media.hasAttribute("crossorigin")) media.setAttribute("crossorigin", "anonymous")
-        return when (val source = openWebSpectrumReader(media, config)) {
+        return when (val source = openWebSpectrumReader(media, config, effectiveGain())) {
             is KMResult.Success -> {
+                webAudioAttached = true
+                // Keep the HTMLMediaElement unattenuated so AnalyserNode stays pre-volume/pre-mute.
+                media.volume = 1.0
+                media.muted = false
+                setWebAudioGain(media, effectiveGain())
                 val created = WebAudioAnalyzer(config, { analyzer = null }, source.value)
                 analyzer = created
                 KMResult.Success(created)
@@ -102,15 +113,46 @@ internal class WebKMPlayerBackend internal constructor(
     }
 
     override fun setVolume(volume: Double): KMResult<Unit> {
-        if (!volume.isFinite() || volume !in 0.0..100.0) return fail("invalid-volume", "volume must be between 0 and 100")
-        return action {
-            media.volume = volume / 100.0
-            mutableState.update { it.copy(volume = volume) }
+        if (!volume.isFinite() || volume !in 0.0..KMPlayerMaxVolume) {
+            return fail("invalid-volume", "volume must be between 0 and ${KMPlayerMaxVolume.toInt()}")
+        }
+        return actionResult {
+            if (webAudioAttached) {
+                requestedVolume = volume
+                media.volume = 1.0
+                media.muted = false
+                setWebAudioGain(media, effectiveGain())
+            } else if (volume > 100.0) {
+                if (!media.hasAttribute("crossorigin")) media.setAttribute("crossorigin", "anonymous")
+                val nextGain = if (muted) 0.0 else volume / 100.0
+                if (!attachWebAudioGain(media, nextGain)) {
+                    return@actionResult fail(
+                        "audio-context-unavailable",
+                        "Web Audio is unavailable for volume amplification above 100%",
+                    )
+                }
+                webAudioAttached = true
+                requestedVolume = volume
+                media.volume = 1.0
+                media.muted = false
+            } else {
+                requestedVolume = volume
+                media.volume = volume / 100.0
+            }
+            mutableState.update { it.copy(volume = requestedVolume) }
+            KMResult.Success(Unit)
         }
     }
 
     override fun setMuted(muted: Boolean): KMResult<Unit> = action {
-        media.muted = muted
+        this.muted = muted
+        if (webAudioAttached) {
+            media.volume = 1.0
+            media.muted = false
+            setWebAudioGain(media, effectiveGain())
+        } else {
+            media.muted = muted
+        }
         mutableState.update { it.copy(muted = muted) }
     }
 
@@ -130,8 +172,11 @@ internal class WebKMPlayerBackend internal constructor(
         val source = currentSource
         val wasPlaying = mutableState.value.playWhenReady
         val oldPosition = old.currentTime.takeIf { it.isFinite() && it >= 0.0 }
-        val volume = old.volume
-        val muted = old.muted
+        if (!webAudioAttached) {
+            requestedVolume = old.volume * 100.0
+            muted = old.muted
+        }
+        val needsWebAudio = webAudioAttached || analyzer != null || requestedVolume > 100.0
         val speed = old.playbackRate
 
         removeListeners(old)
@@ -143,10 +188,24 @@ internal class WebKMPlayerBackend internal constructor(
 
         videoEnabled = enabled
         media = createMediaElement(enabled) ?: return@actionResult fail("html-media", "Unable to create HTMLMediaElement")
-        analyzer?.reattach(media)
+        if (needsWebAudio && !media.hasAttribute("crossorigin")) media.setAttribute("crossorigin", "anonymous")
+        webAudioAttached = false
+        val gain = effectiveGain()
+        if (analyzer != null) {
+            analyzer?.reattach(media, gain)
+            webAudioAttached = hasWebAudioMedia(media)
+        } else if (needsWebAudio) {
+            webAudioAttached = attachWebAudioGain(media, gain)
+        }
         releaseWebAudioMedia(old)
-        media.volume = volume
-        media.muted = muted
+        if (webAudioAttached) {
+            media.volume = 1.0
+            media.muted = false
+            setWebAudioGain(media, gain)
+        } else {
+            media.volume = requestedVolume / 100.0
+            media.muted = muted
+        }
         media.playbackRate = speed
         pendingSeekSeconds = oldPosition
         configureMediaElement()
@@ -255,6 +314,10 @@ internal class WebKMPlayerBackend internal constructor(
                 break
             }
         }
+        if (!webAudioAttached) {
+            requestedVolume = media.volume * 100.0
+            muted = media.muted
+        }
         mutableState.update {
             it.copy(
                 position = (media.currentTime.coerceAtLeast(0.0) * 1000.0).roundToLong().milliseconds,
@@ -262,8 +325,8 @@ internal class WebKMPlayerBackend internal constructor(
                     (seconds * 1000.0).roundToLong().milliseconds
                 },
                 duration = duration?.let { seconds -> (seconds * 1000.0).roundToLong().milliseconds },
-                volume = media.volume * 100.0,
-                muted = media.muted,
+                volume = requestedVolume,
+                muted = muted,
                 speed = media.playbackRate,
                 seekable = media.seekable.length > 0,
                 videoWidth = video?.videoWidth?.takeIf { width -> width > 0 },

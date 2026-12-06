@@ -208,6 +208,99 @@ private fun KotlinNativeTarget.configureMediaFoundationInterop() {
     }
 }
 
+private fun KotlinNativeTarget.configureAvAudioTapInterop(
+    sdk: String,
+    arch: String,
+    minVersionFlag: String,
+) {
+    val targetName = name
+    val stem = targetName.environmentStem()
+    val outputDir = project.layout.buildDirectory.dir("native/avaudiotap/$targetName")
+    val objectFile = outputDir.map { it.file("kmplayer_av_audio_tap.o") }
+    val archiveFile = outputDir.map { it.file("libkmplayer_av_audio_tap.a") }
+    val suffix = targetName.replaceFirstChar(Char::uppercaseChar)
+    val hostOs = System.getProperty("os.name").lowercase()
+    val isMacHost = hostOs.contains("mac")
+    val configuredCompiler = project.providers.environmentVariable("KMPLAYER_${stem}_CC")
+    val configuredArchiver = project.providers.environmentVariable("KMPLAYER_${stem}_AR")
+    val compilerAvailable = configuredCompiler.isPresent || isMacHost
+    val archiverAvailable = configuredArchiver.isPresent || isMacHost
+    val bridgeSources = files(
+        "src/nativeInterop/cinterop/kmplayer_av_audio_tap.m",
+        "src/nativeInterop/cinterop/include/kmplayer_av_audio_tap.h",
+        "src/nativeInterop/cinterop/include/kmplayer_av_audio_tap_core.h",
+        "src/nativeInterop/cinterop/include/kmplayer_av_audio_tap_impl.h",
+    )
+
+    val compileBridge = project.tasks.register<Exec>("compileKMPlayerAvAudioTap$suffix") {
+        inputs.files(bridgeSources)
+        outputs.file(objectFile)
+        onlyIf("an Apple Xcode toolchain is available for $targetName") { compilerAvailable }
+        doFirst {
+            outputDir.get().asFile.mkdirs()
+            val compiler = configuredCompiler.orNull?.commandParts()?.takeIf(List<String>::isNotEmpty)
+                ?: listOf("xcrun", "--sdk", sdk, "clang")
+            val extraFlags = project.providers.environmentVariable("KMPLAYER_${stem}_CFLAGS").orNull
+                ?.commandParts()
+                .orEmpty()
+            commandLine(
+                compiler + listOf(
+                    "-x", "objective-c",
+                    "-fobjc-arc",
+                    "-fblocks",
+                    "-O2",
+                    "-arch", arch,
+                    minVersionFlag,
+                    "-Isrc/nativeInterop/cinterop/include",
+                ) + extraFlags + listOf(
+                    "-c",
+                    "src/nativeInterop/cinterop/kmplayer_av_audio_tap.m",
+                    "-o",
+                    objectFile.get().asFile.absolutePath,
+                ),
+            )
+        }
+    }
+
+    val archiveBridge = project.tasks.register<Exec>("archiveKMPlayerAvAudioTap$suffix") {
+        dependsOn(compileBridge)
+        inputs.file(objectFile)
+        outputs.file(archiveFile)
+        onlyIf("an Apple Xcode toolchain is available for $targetName") {
+            compilerAvailable && archiverAvailable
+        }
+        doFirst {
+            val out = archiveFile.get().asFile
+            out.parentFile.mkdirs()
+            out.delete()
+            val archiver = configuredArchiver.orNull?.commandParts()?.takeIf(List<String>::isNotEmpty)
+                ?: listOf("libtool")
+            commandLine(
+                archiver + listOf(
+                    "-static",
+                    "-o",
+                    out.absolutePath,
+                    objectFile.get().asFile.absolutePath,
+                ),
+            )
+        }
+    }
+
+    compilations.getByName("main") {
+        cinterops.create("KMPlayerAvAudioTap") {
+            defFile(project.file("src/nativeInterop/cinterop/kmplayer-av-audio-tap-$targetName.def"))
+        }
+    }
+
+    project.tasks.matching { it.name == "cinteropKMPlayerAvAudioTap$suffix" }.configureEach {
+        dependsOn(archiveBridge)
+        inputs.file(archiveFile)
+        onlyIf("an Apple native toolchain is available") {
+            compilerAvailable && archiverAvailable
+        }
+    }
+}
+
 private fun KotlinNativeTarget.configureGStreamerInterop() {
     val targetName = name
     val stem = targetName.environmentStem()
@@ -347,11 +440,11 @@ kotlin {
         mingwX64 { configureMediaFoundationInterop() }
     }
     jvm { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
-    macosX64()
-    macosArm64()
-    iosArm64()
-    iosSimulatorArm64()
-    iosX64()
+    macosX64 { configureAvAudioTapInterop("macosx", "x86_64", "-mmacosx-version-min=11.0") }
+    macosArm64 { configureAvAudioTapInterop("macosx", "arm64", "-mmacosx-version-min=11.0") }
+    iosArm64 { configureAvAudioTapInterop("iphoneos", "arm64", "-mios-version-min=12.0") }
+    iosSimulatorArm64 { configureAvAudioTapInterop("iphonesimulator", "arm64", "-mios-simulator-version-min=12.0") }
+    iosX64 { configureAvAudioTapInterop("iphonesimulator", "x86_64", "-mios-simulator-version-min=12.0") }
 
     js {
         browser()

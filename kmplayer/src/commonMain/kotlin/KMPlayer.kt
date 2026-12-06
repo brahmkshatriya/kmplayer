@@ -34,7 +34,7 @@ public enum class KMBackendKind {
     HtmlMedia,
 }
 
-internal const val GStreamerMaxVolume = 150.0
+internal const val KMPlayerMaxVolume: Double = 1000.0
 
 public enum class KMMediaSourceType {
     Auto,
@@ -68,6 +68,7 @@ public data class KMPlayerCapabilities(
     val seeking: Boolean = true,
     val playbackRate: Boolean = true,
     val nativeVideoSurface: Boolean = true,
+    val maxVolume: Double = KMPlayerMaxVolume,
 )
 
 public data class KMPlayerState(
@@ -187,7 +188,8 @@ public class KMPlayer internal constructor(
     private var videoSurfaceCount: Int = 0
 
     /**
-     * Player volume as a percentage. GStreamer also supports amplification up to 150%.
+     * Player volume as a percentage in the `0..1000` range. Values above `100` apply
+     * software amplification.
      *
      * Property assignment is the convenient API and throws if the platform rejects the change.
      * Use [setVolume] when explicit [KMResult] handling is preferred.
@@ -252,6 +254,7 @@ public class KMPlayer internal constructor(
     public fun setAudioOutputDevice(deviceId: String?): KMResult<Unit> = platformBackend.setAudioOutputDevice(deviceId)
 
     /** Analyze decoded audio from this player without capturing other applications' sound.
+     * Frames reflect decoded audio independently of player volume and mute settings.
      * Analysis is optional and may disable hardware offload on some platforms.
      * Backends without a compatible audio tap report audio-analysis-unavailable. */
     public fun createAudioAnalyzer(config: KMAudioAnalyzerConfig = KMAudioAnalyzerConfig()): KMResult<KMAudioAnalyzer> {
@@ -301,6 +304,8 @@ public class KMPlayer internal constructor(
     }
 
     public companion object {
+        public const val MaxVolume: Double = KMPlayerMaxVolume
+
         public fun create(config: KMPlayerConfig = KMPlayerConfig()): KMResult<KMPlayer> =
             when (val backend = createPlatformKMPlayerBackend(config)) {
                 is KMResult.Success -> {

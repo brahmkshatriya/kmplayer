@@ -1,0 +1,7 @@
+headers = kmplayer_av_audio_tap.h
+headerFilter = kmplayer_av_audio_tap.h
+package = dev.brahmkshatriya.kmplayer.avaudiotap
+compilerOpts = -Isrc/nativeInterop/cinterop/include
+staticLibraries = libkmplayer_av_audio_tap.a
+libraryPaths = build/native/avaudiotap/macosArm64
+linkerOpts = -framework Foundation -framework AVFoundation -framework CoreMedia -framework MediaToolbox -framework AudioToolbox

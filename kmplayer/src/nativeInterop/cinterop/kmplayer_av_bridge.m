@@ -1,4 +1,5 @@
 #import "kmplayer_av_bridge.h"
+#import "kmplayer_av_audio_tap_impl.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
@@ -31,8 +32,15 @@ static char KMItemStatusContext, KMItemTracksContext, KMTimeControlContext;
 @property(nonatomic) int64_t pendingSeek;
 @property(nonatomic) CGAffineTransform videoTransform;
 @property(nonatomic) CVPixelBufferRef renderBuffer;
+@property(nonatomic) kmplayer_av_audio_tap *audioTap;
+@property(nonatomic) BOOL audioTapAttached;
+@property(nonatomic) BOOL analysisRequested;
+@property(nonatomic) double volume;
+@property(nonatomic) BOOL muted;
 - (void)removeItem;
 - (void)applyVideoPolicy;
+- (void)attachAudioTapIfNeeded;
+- (void)applyVolume;
 - (void)push:(int)event message:(NSString *)message;
 - (void)seek:(int64_t)position;
 @end
@@ -44,12 +52,35 @@ static char KMItemStatusContext, KMItemTracksContext, KMTimeControlContext;
         _events = [NSMutableArray array];
         _notifications = [NSMutableArray array];
         _speed = 1.0;
+        _volume = 1.0;
         _pendingSeek = -1;
         _videoTransform = CGAffineTransformIdentity;
+        _audioTap = kmplayer_av_audio_tap_create();
         _player = [AVPlayer new];
         [_player addObserver:self forKeyPath:@"timeControlStatus" options:NSKeyValueObservingOptionNew context:&KMTimeControlContext];
     }
     return self;
+}
+- (void)dealloc {
+    if (_audioTap) {
+        kmplayer_av_audio_tap_destroy(_audioTap);
+        _audioTap = NULL;
+    }
+}
+- (void)attachAudioTapIfNeeded {
+    if (_closed || _audioTapAttached || !_item || !_audioTap) return;
+    if (!_analysisRequested && (_muted || _volume <= 1.0)) return;
+    if (kmplayer_av_audio_tap_attach(_audioTap, (__bridge void *)_item)) {
+        _audioTapAttached = YES;
+    }
+}
+- (void)applyVolume {
+    double clamped = _volume > 1.0 ? 1.0 : _volume;
+    _player.muted = _muted;
+    _player.volume = _muted ? 0.0f : (float)clamped;
+    float boost = (_muted || _volume <= 1.0) ? 1.0f : (float)_volume;
+    if (_audioTap) kmplayer_av_audio_tap_set_gain(_audioTap, boost);
+    if (!_muted && _volume > 1.0) [self attachAudioTapIfNeeded];
 }
 - (void)push:(int)event message:(NSString *)message {
     if (_closed) return;
@@ -70,10 +101,12 @@ static char KMItemStatusContext, KMItemTracksContext, KMTimeControlContext;
     for (id observer in _notifications) [[NSNotificationCenter defaultCenter] removeObserver:observer];
     [_notifications removeAllObjects];
     if (_item) {
+        if (_audioTap) kmplayer_av_audio_tap_detach(_audioTap, (__bridge void *)_item);
         [_item removeObserver:self forKeyPath:@"status" context:&KMItemStatusContext];
         [_item removeObserver:self forKeyPath:@"tracks" context:&KMItemTracksContext];
         if (_output) [_item removeOutput:_output];
     }
+    _audioTapAttached = NO;
     _output = nil;
     [_player replaceCurrentItemWithPlayerItem:nil];
     _item = nil;
@@ -96,6 +129,9 @@ static char KMItemStatusContext, KMItemTracksContext, KMTimeControlContext;
         }
         if (object != self.item) return;
         [self applyVideoPolicy];
+        if (self.item.status != AVPlayerItemStatusFailed) {
+            [self attachAudioTapIfNeeded];
+        }
         if (self.item.status == AVPlayerItemStatusFailed) {
             [self push:KM_AV_ERROR message:self.item.error.localizedDescription ?: @"AVPlayer could not open this source"];
         } else if (self.item.status == AVPlayerItemStatusReadyToPlay && !self.ready) {
@@ -108,6 +144,7 @@ static char KMItemStatusContext, KMItemTracksContext, KMTimeControlContext;
 }
 - (void)seek:(int64_t)position {
     if (position < 0) position = 0;
+    if (_audioTap) kmplayer_av_audio_tap_reset(_audioTap);
     self.pendingSeek = position;
     AVPlayerItem *item = _item;
     __weak KMAVPlayer *weakSelf = self;
@@ -161,6 +198,10 @@ void kmplayer_av_player_destroy(kmplayer_av_player *handle) {
             [owner.player pause];
             [owner removeItem];
             [owner.player removeObserver:owner forKeyPath:@"timeControlStatus" context:&KMTimeControlContext];
+            if (owner.audioTap) {
+                kmplayer_av_audio_tap_destroy(owner.audioTap);
+                owner.audioTap = NULL;
+            }
             [owner.events removeAllObjects];
         } });
     }
@@ -203,6 +244,9 @@ int kmplayer_av_player_load(kmplayer_av_player *handle, const char *uri, int pla
             }];
             [owner.notifications addObjectsFromArray:@[ended, failed]];
             [owner.player replaceCurrentItemWithPlayerItem:item];
+            owner.audioTapAttached = NO;
+            [owner attachAudioTapIfNeeded];
+            [owner applyVolume];
             result = 1;
         }
     );
@@ -220,11 +264,11 @@ int kmplayer_av_player_seek_ms(kmplayer_av_player *handle, int64_t position) {
     KM_READ(int, 0, [owner seek:position]; result = 1;);
 }
 int kmplayer_av_player_set_volume(kmplayer_av_player *handle, double volume) {
-    if (!isfinite(volume) || volume < 0.0 || volume > 1.0) return 0;
-    KM_READ(int, 0, owner.player.volume = (float)volume; result = 1;);
+    if (!isfinite(volume) || volume < 0.0 || volume > 10.0) return 0;
+    KM_READ(int, 0, owner.volume = volume; [owner applyVolume]; result = 1;);
 }
 int kmplayer_av_player_set_muted(kmplayer_av_player *handle, int muted) {
-    KM_READ(int, 0, owner.player.muted = muted != 0; result = 1;);
+    KM_READ(int, 0, owner.muted = muted != 0; [owner applyVolume]; result = 1;);
 }
 int kmplayer_av_player_set_speed(kmplayer_av_player *handle, double speed) {
     if (!isfinite(speed) || speed <= 0.0 || speed > FLT_MAX) return 0;
@@ -248,9 +292,29 @@ int kmplayer_av_player_set_video_enabled(kmplayer_av_player *handle, int enabled
         result = 1;
     );
 }
-// AVFoundation audio analysis is not implemented by the native Kotlin backend either.
-int kmplayer_av_player_set_audio_analysis(kmplayer_av_player *handle, int enabled) { return 0; }
-int kmplayer_av_player_copy_audio_samples(kmplayer_av_player *handle, float *samples, int capacity, int *rate) { return 0; }
+int kmplayer_av_player_set_audio_analysis(kmplayer_av_player *handle, int enabled) {
+    KM_READ(int, 0,
+        if (owner.audioTap) {
+            owner.analysisRequested = enabled != 0;
+            kmplayer_av_audio_tap_set_enabled(owner.audioTap, enabled);
+            if (enabled) [owner attachAudioTapIfNeeded];
+            result = 1;
+        }
+    );
+}
+int kmplayer_av_player_copy_audio_samples(kmplayer_av_player *handle, float *samples, int capacity, int *rate) {
+    if (!samples || capacity <= 0) {
+        if (rate) *rate = 0;
+        return 0;
+    }
+    KM_READ(int, 0,
+        if (owner.audioTap) {
+            double seconds = CMTimeGetSeconds(owner.player.currentTime);
+            double playbackTime = (isfinite(seconds) && seconds >= 0.0) ? seconds : (double)NAN;
+            result = kmplayer_av_audio_tap_copy_samples(owner.audioTap, samples, capacity, rate, playbackTime);
+        }
+    );
+}
 int64_t kmplayer_av_player_position_ms(kmplayer_av_player *handle) {
     KM_READ(int64_t, -1, result = owner.pendingSeek >= 0 ? owner.pendingSeek : km_time_ms(owner.player.currentTime););
 }

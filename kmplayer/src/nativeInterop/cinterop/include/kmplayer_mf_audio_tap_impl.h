@@ -42,6 +42,10 @@ public:
         LeaveCriticalSection(&lock_);
     }
 
+    void set_gain(float gain) {
+        gain_.store(gain, std::memory_order_relaxed);
+    }
+
     void reset() {
         EnterCriticalSection(&lock_);
         clear_samples();
@@ -205,7 +209,15 @@ public:
         if (!sample || flags != 0) return E_INVALIDARG;
         if (!input_type_ || !output_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
         if (pending_) return MF_E_NOTACCEPTING;
+        // Capture pre-boost PCM so analysis is independent of software volume amplification.
         capture(sample);
+        const float gain = gain_.load(std::memory_order_relaxed);
+        if (gain > 1.0f) {
+            if (IMFSample *scaled = scale_sample(sample, gain)) {
+                pending_ = scaled;
+                return S_OK;
+            }
+        }
         sample->AddRef();
         pending_ = sample;
         return S_OK;
@@ -230,6 +242,7 @@ private:
     IMFSample *pending_ = nullptr;
     CRITICAL_SECTION lock_;
     bool enabled_ = false;
+    std::atomic<float> gain_{1.0f};
     float samples_[kCapacity] = {};
     unsigned int read_ = 0;
     unsigned int write_ = 0;
@@ -347,5 +360,120 @@ private:
             buffer->Unlock();
         }
         buffer->Release();
+    }
+
+    IMFSample *scale_sample(IMFSample *sample, float gain) {
+        EnterCriticalSection(&lock_);
+        const UINT32 bits = bits_;
+        const bool floating = floating_;
+        LeaveCriticalSection(&lock_);
+
+        IMFMediaBuffer *in_buf = nullptr;
+        if (FAILED(sample->ConvertToContiguousBuffer(&in_buf)) || !in_buf) return nullptr;
+        BYTE *in_bytes = nullptr;
+        DWORD length = 0;
+        if (FAILED(in_buf->Lock(&in_bytes, nullptr, &length)) || length == 0) {
+            if (in_bytes) in_buf->Unlock();
+            in_buf->Release();
+            return nullptr;
+        }
+
+        IMFSample *out_sample = nullptr;
+        IMFMediaBuffer *out_buf = nullptr;
+        if (FAILED(MFCreateSample(&out_sample)) || FAILED(MFCreateMemoryBuffer(length, &out_buf))) {
+            if (out_buf) out_buf->Release();
+            if (out_sample) out_sample->Release();
+            in_buf->Unlock();
+            in_buf->Release();
+            return nullptr;
+        }
+
+        BYTE *out_bytes = nullptr;
+        if (FAILED(out_buf->Lock(&out_bytes, nullptr, nullptr))) {
+            out_buf->Release();
+            out_sample->Release();
+            in_buf->Unlock();
+            in_buf->Release();
+            return nullptr;
+        }
+
+        if (floating && bits == 32) {
+            const DWORD count = length / 4u;
+            for (DWORD i = 0; i < count; ++i) {
+                float value = 0.0f;
+                std::memcpy(&value, in_bytes + i * 4u, sizeof(value));
+                value = std::isfinite(value) ? std::max(-1.0f, std::min(1.0f, value * gain)) : 0.0f;
+                std::memcpy(out_bytes + i * 4u, &value, sizeof(value));
+            }
+            const DWORD rem = length % 4u;
+            if (rem) std::memcpy(out_bytes + count * 4u, in_bytes + count * 4u, rem);
+        } else if (!floating && bits == 16) {
+            const DWORD count = length / 2u;
+            for (DWORD i = 0; i < count; ++i) {
+                int16_t value = 0;
+                std::memcpy(&value, in_bytes + i * 2u, sizeof(value));
+                const long scaled = std::lrintf(static_cast<float>(value) * gain);
+                const int16_t clamped = static_cast<int16_t>(std::max(-32768L, std::min(32767L, scaled)));
+                std::memcpy(out_bytes + i * 2u, &clamped, sizeof(clamped));
+            }
+            const DWORD rem = length % 2u;
+            if (rem) std::memcpy(out_bytes + count * 2u, in_bytes + count * 2u, rem);
+        } else if (!floating && bits == 24) {
+            const DWORD count = length / 3u;
+            const double dgain = static_cast<double>(gain);
+            for (DWORD i = 0; i < count; ++i) {
+                const BYTE *p = in_bytes + i * 3u;
+                BYTE *q = out_bytes + i * 3u;
+                const int32_t value = static_cast<int32_t>(p[0]) |
+                    (static_cast<int32_t>(p[1]) << 8) |
+                    (static_cast<int32_t>(static_cast<int8_t>(p[2])) << 16);
+                const int64_t scaled = std::llround(static_cast<double>(value) * dgain);
+                const int32_t clamped = static_cast<int32_t>(
+                    std::max<int64_t>(-8388608LL, std::min<int64_t>(8388607LL, scaled)));
+                const uint32_t packed = static_cast<uint32_t>(clamped);
+                q[0] = static_cast<BYTE>(packed & 0xffu);
+                q[1] = static_cast<BYTE>((packed >> 8) & 0xffu);
+                q[2] = static_cast<BYTE>((packed >> 16) & 0xffu);
+            }
+            const DWORD rem = length % 3u;
+            if (rem) std::memcpy(out_bytes + count * 3u, in_bytes + count * 3u, rem);
+        } else if (!floating && bits == 32) {
+            const DWORD count = length / 4u;
+            const double dgain = static_cast<double>(gain);
+            for (DWORD i = 0; i < count; ++i) {
+                int32_t value = 0;
+                std::memcpy(&value, in_bytes + i * 4u, sizeof(value));
+                const double scaled = std::max(-2147483648.0,
+                    std::min(2147483647.0, static_cast<double>(value) * dgain));
+                const int64_t rounded = std::llround(scaled);
+                const int32_t clamped = static_cast<int32_t>(
+                    std::max<int64_t>(-2147483648LL, std::min<int64_t>(2147483647LL, rounded)));
+                std::memcpy(out_bytes + i * 4u, &clamped, sizeof(clamped));
+            }
+            const DWORD rem = length % 4u;
+            if (rem) std::memcpy(out_bytes + count * 4u, in_bytes + count * 4u, rem);
+        } else {
+            std::memcpy(out_bytes, in_bytes, length);
+        }
+
+        out_buf->Unlock();
+        out_buf->SetCurrentLength(length);
+        in_buf->Unlock();
+        in_buf->Release();
+
+        sample->CopyAllItems(out_sample);
+        DWORD sample_flags = 0;
+        if (SUCCEEDED(sample->GetSampleFlags(&sample_flags))) out_sample->SetSampleFlags(sample_flags);
+        LONGLONG ts = 0;
+        if (SUCCEEDED(sample->GetSampleTime(&ts))) out_sample->SetSampleTime(ts);
+        LONGLONG dur = 0;
+        if (SUCCEEDED(sample->GetSampleDuration(&dur))) out_sample->SetSampleDuration(dur);
+        if (FAILED(out_sample->AddBuffer(out_buf))) {
+            out_buf->Release();
+            out_sample->Release();
+            return nullptr;
+        }
+        out_buf->Release();
+        return out_sample;
     }
 };

@@ -3,7 +3,7 @@
 package dev.brahmkshatriya.kmplayer.internal
 
 import cnames.structs.kmplayer_gst_player
-import dev.brahmkshatriya.kmplayer.GStreamerMaxVolume
+import dev.brahmkshatriya.kmplayer.KMPlayerMaxVolume
 import dev.brahmkshatriya.kmplayer.KMBackendKind
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzer
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzerConfig
@@ -166,10 +166,13 @@ internal class GStreamerKMPlayerBackend(
         clearSpectrum()
         val ok = kmplayer_gst_player_load(handle, source.uri.cstr.getPointer(this), if (playWhenReady) 1 else 0)
         if (ok == 0) return@memScoped failure("gstreamer-load", "GStreamer rejected the media source")
+        val previous = mutableState.value
         mutableState.value = KMPlayerState(
             mediaStatus = KMMediaStatus.Opening,
             playWhenReady = playWhenReady,
             isBuffering = true,
+            volume = previous.volume,
+            muted = previous.muted,
             uri = source.uri,
         )
         KMResult.Success(Unit)
@@ -208,8 +211,8 @@ internal class GStreamerKMPlayerBackend(
     }
 
     override fun setVolume(volume: Double): KMResult<Unit> {
-        if (!volume.isFinite() || volume !in 0.0..GStreamerMaxVolume)
-            return failure("invalid-volume", "volume must be between 0 and ${GStreamerMaxVolume.toInt()}")
+        if (!volume.isFinite() || volume !in 0.0..KMPlayerMaxVolume)
+            return failure("invalid-volume", "volume must be between 0 and ${KMPlayerMaxVolume.toInt()}")
         return nativeAction("gstreamer-volume") {
             kmplayer_gst_player_set_volume(handle, volume / 100.0)
         }.also { result ->

@@ -38,7 +38,8 @@ val buildJvmWindows = tasks.register<Exec>("buildJvmNativeBridgeWindowsX64") {
 val buildJvmMac = listOf("X64" to "x86_64", "Arm64" to "aarch64").map { (suffix, arch) ->
     tasks.register<Exec>("buildJvmNativeBridgeMacos$suffix") {
         val output = jvmBridgeRoot.map { it.file("macos-$arch/libkmplayer_av.dylib") }
-        inputs.files(jvmNativeSource.resolve("kmplayer_av_bridge.m"), jvmNativeIncludes.resolve("kmplayer_av_bridge.h"))
+        inputs.files(jvmNativeSource.resolve("kmplayer_av_bridge.m"))
+        inputs.dir(jvmNativeIncludes)
         outputs.file(output)
         doFirst {
             output.get().asFile.parentFile.mkdirs()
@@ -49,6 +50,7 @@ val buildJvmMac = listOf("X64" to "x86_64", "Arm64" to "aarch64").map { (suffix,
                 jvmNativeSource.resolve("kmplayer_av_bridge.m").absolutePath,
                 "-framework", "Foundation", "-framework", "AVFoundation", "-framework", "CoreMedia",
                 "-framework", "CoreVideo", "-framework", "CoreImage", "-framework", "CoreGraphics",
+                "-framework", "MediaToolbox", "-framework", "AudioToolbox",
                 "-Wl,-install_name,@rpath/libkmplayer_av.dylib", "-o", output.get().asFile.absolutePath))
         }
     }

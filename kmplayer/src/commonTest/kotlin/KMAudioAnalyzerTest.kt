@@ -17,6 +17,12 @@ import kotlin.test.assertTrue
 
 class KMAudioAnalyzerTest {
     @Test
+    fun playerCapabilitiesExposeMaxVolume() {
+        assertEquals(1000.0, KMPlayer.MaxVolume)
+        assertEquals(1000.0, KMPlayerCapabilities(backend = KMBackendKind.Media3, hls = true).maxVolume)
+    }
+
+    @Test
     fun configRequiresPowerOfTwoAndValidRate() {
         assertTrue(KMAudioAnalyzerConfig().isValid())
         assertFalse(KMAudioAnalyzerConfig(fftSize = 500).isValid())

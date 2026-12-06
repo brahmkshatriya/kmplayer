@@ -33,7 +33,17 @@ internal interface WebSpectrumReader : AutoCloseable {
 internal expect fun openWebSpectrumReader(
     media: HTMLMediaElement,
     config: KMAudioAnalyzerConfig,
+    initialGain: Double = 1.0,
 ): KMResult<WebSpectrumReader>
+
+/** Attach a persistent Web Audio GainNode for volume amplification on the media element. */
+internal expect fun attachWebAudioGain(media: HTMLMediaElement, gain: Double): Boolean
+
+/** Update the active Web Audio GainNode if one is attached to the media element. */
+internal expect fun setWebAudioGain(media: HTMLMediaElement, gain: Double)
+
+/** Returns true if a Web Audio graph is currently attached to the media element. */
+internal expect fun hasWebAudioMedia(media: HTMLMediaElement): Boolean
 
 /** Disconnect and close the persistent Web Audio routing when the media element is retired. */
 internal expect fun releaseWebAudioMedia(media: HTMLMediaElement)
@@ -61,10 +71,10 @@ internal class WebAudioAnalyzer(
     }
 
     /** Reattach when kmplayer replaces its HTMLMediaElement for a video surface. */
-    fun reattach(media: HTMLMediaElement) {
+    fun reattach(media: HTMLMediaElement, initialGain: Double = 1.0) {
         reader.close()
         mutableFrames.value = null
-        when (val reopened = openWebSpectrumReader(media, config)) {
+        when (val reopened = openWebSpectrumReader(media, config, initialGain)) {
             is KMResult.Success -> reader = reopened.value
             is KMResult.Failure -> close()
         }

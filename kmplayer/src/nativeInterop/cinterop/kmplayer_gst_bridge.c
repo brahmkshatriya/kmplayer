@@ -240,7 +240,7 @@ int kmplayer_gst_player_seek_ms(kmplayer_gst_player *player, int64_t position_ms
 }
 
 int kmplayer_gst_player_set_volume(kmplayer_gst_player *player, double volume_0_to_1) {
-    if (!player) return 0;
+    if (!player || !isfinite(volume_0_to_1) || volume_0_to_1 < 0.0 || volume_0_to_1 > 10.0) return 0;
     g_object_set(G_OBJECT(player->playbin), "volume", volume_0_to_1, NULL);
     return 1;
 }

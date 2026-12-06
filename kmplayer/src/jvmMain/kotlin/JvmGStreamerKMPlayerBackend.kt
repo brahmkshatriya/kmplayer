@@ -212,8 +212,8 @@ internal class JvmGStreamerKMPlayerBackend(
     }
 
     override fun setVolume(volume: Double): KMResult<Unit> = action("gstreamer-volume") {
-        if (!volume.isFinite() || volume !in 0.0..GStreamerMaxVolume)
-            return@action failure("invalid-volume", "volume must be between 0 and ${GStreamerMaxVolume.toInt()}")
+        if (!volume.isFinite() || volume !in 0.0..KMPlayerMaxVolume)
+            return@action failure("invalid-volume", "volume must be between 0 and ${KMPlayerMaxVolume.toInt()}")
         pipeline.setVolume(volume / 100.0)
         mutableState.update { it.copy(volume = volume) }
         KMResult.Success(Unit)

@@ -18,7 +18,12 @@ private external interface WasmAnalyzerHandle : JsAny {
     fun close()
 }
 
-private fun openHandle(media: HTMLMediaElement, fftSize: Int, smoothing: Double): WasmAnalyzerHandle? = js("""(() => {
+private fun openHandle(
+    media: HTMLMediaElement,
+    fftSize: Int,
+    smoothing: Double,
+    initialGain: Double,
+): WasmAnalyzerHandle? = js("""(() => {
     if (!globalThis.AudioContext && !globalThis.webkitAudioContext) return null;
     const cache = globalThis.__kmplayerAudioSourceCache ||
         (globalThis.__kmplayerAudioSourceCache = new WeakMap());
@@ -26,14 +31,18 @@ private fun openHandle(media: HTMLMediaElement, fftSize: Int, smoothing: Double)
     if (!record) {
         const context = new (globalThis.AudioContext || globalThis.webkitAudioContext)();
         const source = context.createMediaElementSource(media);
-        source.connect(context.destination);
-        record = { context, source };
+        const gainNode = context.createGain();
+        gainNode.gain.value = initialGain;
+        source.connect(gainNode);
+        gainNode.connect(context.destination);
+        record = { context, source, gainNode };
         cache.set(media, record);
     }
     const { context, source } = record;
     const analyser = context.createAnalyser();
     analyser.fftSize = fftSize;
     analyser.smoothingTimeConstant = smoothing;
+    // Tap source directly before the GainNode so spectrum frames ignore volume and mute changes.
     source.connect(analyser);
     context.resume().catch(() => {});
     const spectrum = new Float32Array(fftSize / 2);
@@ -47,6 +56,51 @@ private fun openHandle(media: HTMLMediaElement, fftSize: Int, smoothing: Double)
     };
 })()""")
 
+private fun attachWasmGain(media: HTMLMediaElement, gain: Double): Boolean = js("""(() => {
+    if (!globalThis.AudioContext && !globalThis.webkitAudioContext) return false;
+    const cache = globalThis.__kmplayerAudioSourceCache ||
+        (globalThis.__kmplayerAudioSourceCache = new WeakMap());
+    let record = cache.get(media);
+    if (!record) {
+        const context = new (globalThis.AudioContext || globalThis.webkitAudioContext)();
+        const source = context.createMediaElementSource(media);
+        const gainNode = context.createGain();
+        gainNode.gain.value = gain;
+        source.connect(gainNode);
+        gainNode.connect(context.destination);
+        record = { context, source, gainNode };
+        cache.set(media, record);
+    } else {
+        record.gainNode.gain.value = gain;
+    }
+    record.context.resume().catch(() => {});
+    return true;
+})()""")
+
+private fun setWasmGain(media: HTMLMediaElement, gain: Double): Unit = js("""(() => {
+    const cache = globalThis.__kmplayerAudioSourceCache;
+    const record = cache && cache.get(media);
+    if (record) record.gainNode.gain.value = gain;
+})()""")
+
+private fun hasWasmRecord(media: HTMLMediaElement): Boolean = js("""(() => {
+    const cache = globalThis.__kmplayerAudioSourceCache;
+    return Boolean(cache && cache.get(media));
+})()""")
+
+internal actual fun attachWebAudioGain(media: HTMLMediaElement, gain: Double): Boolean = try {
+    attachWasmGain(media, gain)
+} catch (_: Throwable) {
+    false
+}
+
+internal actual fun setWebAudioGain(media: HTMLMediaElement, gain: Double) {
+    setWasmGain(media, gain)
+}
+
+internal actual fun hasWebAudioMedia(media: HTMLMediaElement): Boolean =
+    hasWasmRecord(media)
+
 internal actual fun releaseWebAudioMedia(media: HTMLMediaElement) {
     closeWebAudioMedia(media)
 }
@@ -56,6 +110,7 @@ private fun closeWebAudioMedia(media: HTMLMediaElement): Unit = js("""(() => {
     const record = cache && cache.get(media);
     if (!record) return;
     record.source.disconnect();
+    record.gainNode.disconnect();
     record.context.close();
     cache.delete(media);
 })()""")
@@ -73,8 +128,9 @@ private fun resumeWasmAudioMedia(media: HTMLMediaElement): Unit = js("""(() => {
 internal actual fun openWebSpectrumReader(
     media: HTMLMediaElement,
     config: KMAudioAnalyzerConfig,
+    initialGain: Double,
 ): KMResult<WebSpectrumReader> = try {
-    val handle = openHandle(media, config.fftSize, config.smoothing.toDouble())
+    val handle = openHandle(media, config.fftSize, config.smoothing.toDouble(), initialGain)
         ?: return KMResult.Failure(KMPlayerError("audio-analysis-unavailable", "Web Audio is unavailable"))
     KMResult.Success(object : WebSpectrumReader {
         private var closed = false

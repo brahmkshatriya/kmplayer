@@ -17,6 +17,7 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.BaseAudioProcessor
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzer
@@ -29,6 +30,7 @@ import dev.brahmkshatriya.kmplayer.KMPlayerCapabilities
 import dev.brahmkshatriya.kmplayer.KMPlayerConfig
 import dev.brahmkshatriya.kmplayer.KMPlayerError
 import dev.brahmkshatriya.kmplayer.KMPlayerEvent
+import dev.brahmkshatriya.kmplayer.KMPlayerMaxVolume
 import dev.brahmkshatriya.kmplayer.KMPlayerState
 import dev.brahmkshatriya.kmplayer.KMResult
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -38,6 +40,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -47,6 +50,7 @@ internal class AndroidKMPlayerBackend internal constructor(
     private val videoAllowed: Boolean,
     initialVideoEnabled: Boolean,
     private val audioTap: KMAndroidAudioTap,
+    private val gainProcessor: KMAndroidGainAudioProcessor,
 ) : KMPlayerBackend {
     private val handler = Handler(Looper.getMainLooper())
     private val mutableState = MutableStateFlow(KMPlayerState())
@@ -65,6 +69,7 @@ internal class AndroidKMPlayerBackend internal constructor(
     )
     private var videoEnabled: Boolean = initialVideoEnabled
     private var analyzer: KMPcmSpectrumAnalyzer? = null
+    private var lastOffloadDisabled: Boolean? = null
 
     override fun createAudioAnalyzer(config: KMAudioAnalyzerConfig): KMResult<KMAudioAnalyzer> {
         if (closed) return KMResult.Failure(KMPlayerError("released", "KMPlayer has been released"))
@@ -72,11 +77,11 @@ internal class AndroidKMPlayerBackend internal constructor(
         val created = KMPcmSpectrumAnalyzer(config) {
             audioTap.analyzer = null
             analyzer = null
-            if (!closed) action { applyVideoMode(videoEnabled) }
+            if (!closed) action { applyAudioOffloadPolicy() }
         }
         analyzer = created
         audioTap.analyzer = created
-        action { applyVideoMode(videoEnabled) }
+        action { applyAudioOffloadPolicy() }
         return KMResult.Success(created)
     }
 
@@ -209,12 +214,12 @@ internal class AndroidKMPlayerBackend internal constructor(
     }
 
     override fun setVolume(volume: Double): KMResult<Unit> {
-        if (!volume.isFinite() || volume !in 0.0..100.0) {
-            return KMResult.Failure(KMPlayerError("invalid-volume", "volume must be between 0 and 100"))
+        if (!volume.isFinite() || volume !in 0.0..KMPlayerMaxVolume) {
+            return KMResult.Failure(KMPlayerError("invalid-volume", "volume must be between 0 and ${KMPlayerMaxVolume.toInt()}"))
         }
         requestedVolume = volume
         return action {
-            player.volume = if (muted) 0f else (requestedVolume / 100.0).toFloat()
+            applyVolume()
             mutableState.update { it.copy(volume = requestedVolume) }
         }
     }
@@ -222,9 +227,16 @@ internal class AndroidKMPlayerBackend internal constructor(
     override fun setMuted(muted: Boolean): KMResult<Unit> {
         this.muted = muted
         return action {
-            player.volume = if (muted) 0f else (requestedVolume / 100.0).toFloat()
+            applyVolume()
             mutableState.update { it.copy(muted = muted) }
         }
+    }
+
+    private fun applyVolume() {
+        val boost = !muted && requestedVolume > 100.0
+        gainProcessor.gain = if (boost) (requestedVolume / 100.0).toFloat() else 1f
+        player.volume = if (muted) 0f else (requestedVolume / 100.0).coerceAtMost(1.0).toFloat()
+        applyAudioOffloadPolicy()
     }
 
     override fun setSpeed(speed: Double): KMResult<Unit> {
@@ -245,10 +257,18 @@ internal class AndroidKMPlayerBackend internal constructor(
         return action { applyVideoMode(enabled) }
     }
 
+    private fun applyAudioOffloadPolicy() {
+        val disableOffload = videoEnabled || analyzer != null || (!muted && requestedVolume > 100.0)
+        if (lastOffloadDisabled == disableOffload) return
+        applyVideoMode(videoEnabled)
+    }
+
     private fun applyVideoMode(enabled: Boolean) {
+        val disableOffload = enabled || analyzer != null || (!muted && requestedVolume > 100.0)
+        lastOffloadDisabled = disableOffload
         val offloadPreferences = TrackSelectionParameters.AudioOffloadPreferences.Builder()
             .setAudioOffloadMode(
-                if (enabled || analyzer != null) {
+                if (disableOffload) {
                     TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
                 } else {
                     TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
@@ -329,9 +349,101 @@ internal class KMAndroidAudioTap : TeeAudioProcessor.AudioBufferSink {
     }
 }
 
+/** Applies linear PCM software gain above 100% with clipping after the analysis tap. */
+internal class KMAndroidGainAudioProcessor : BaseAudioProcessor() {
+    @Volatile var gain: Float = 1f
+
+    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat =
+        when (inputAudioFormat.encoding) {
+            C.ENCODING_PCM_16BIT,
+            C.ENCODING_PCM_24BIT,
+            C.ENCODING_PCM_32BIT,
+            C.ENCODING_PCM_FLOAT -> inputAudioFormat
+            else -> AudioProcessor.AudioFormat.NOT_SET
+        }
+
+    override fun queueInput(inputBuffer: ByteBuffer) {
+        val remaining = inputBuffer.remaining()
+        if (remaining == 0) return
+        val currentGain = gain
+        val output = replaceOutputBuffer(remaining)
+        if (currentGain <= 1f) {
+            output.put(inputBuffer)
+            output.flip()
+            return
+        }
+
+        val order = ByteOrder.nativeOrder()
+        val source = inputBuffer.duplicate().order(order)
+        when (inputAudioFormat.encoding) {
+            C.ENCODING_PCM_16BIT -> {
+                val count = remaining / 2
+                repeat(count) {
+                    val scaled = (source.short * currentGain).roundToInt()
+                    output.putShort(scaled.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+                }
+                repeat(remaining % 2) { output.put(source.get()) }
+            }
+            C.ENCODING_PCM_FLOAT -> {
+                val count = remaining / 4
+                repeat(count) {
+                    val value = source.float
+                    val scaled = if (value.isFinite()) (value * currentGain).coerceIn(-1f, 1f) else 0f
+                    output.putFloat(scaled)
+                }
+                repeat(remaining % 4) { output.put(source.get()) }
+            }
+            C.ENCODING_PCM_24BIT -> {
+                val count = remaining / 3
+                val dgain = currentGain.toDouble()
+                val littleEndian = order == ByteOrder.LITTLE_ENDIAN
+                repeat(count) {
+                    val b0 = source.get()
+                    val b1 = source.get()
+                    val b2 = source.get()
+                    val raw = if (littleEndian) {
+                        (b0.toInt() and 0xff) or ((b1.toInt() and 0xff) shl 8) or (b2.toInt() shl 16)
+                    } else {
+                        (b0.toInt() shl 16) or ((b1.toInt() and 0xff) shl 8) or (b2.toInt() and 0xff)
+                    }
+                    val clamped = (raw.toDouble() * dgain).roundToLong().coerceIn(-8_388_608L, 8_388_607L).toInt()
+                    if (littleEndian) {
+                        output.put((clamped and 0xff).toByte())
+                        output.put(((clamped ushr 8) and 0xff).toByte())
+                        output.put(((clamped ushr 16) and 0xff).toByte())
+                    } else {
+                        output.put(((clamped ushr 16) and 0xff).toByte())
+                        output.put(((clamped ushr 8) and 0xff).toByte())
+                        output.put((clamped and 0xff).toByte())
+                    }
+                }
+                repeat(remaining % 3) { output.put(source.get()) }
+            }
+            C.ENCODING_PCM_32BIT -> {
+                val count = remaining / 4
+                val dgain = currentGain.toDouble()
+                repeat(count) {
+                    val value = source.int
+                    val scaled = (value.toDouble() * dgain)
+                        .coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble())
+                        .roundToLong()
+                        .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
+                        .toInt()
+                    output.putInt(scaled)
+                }
+                repeat(remaining % 4) { output.put(source.get()) }
+            }
+            else -> output.put(source)
+        }
+        inputBuffer.position(inputBuffer.limit())
+        output.flip()
+    }
+}
+
 internal class KMAnalysisRenderersFactory(
     context: Context,
     private val tap: KMAndroidAudioTap,
+    private val gainProcessor: KMAndroidGainAudioProcessor,
 ) : DefaultRenderersFactory(context) {
     override fun buildAudioSink(
         context: Context,
@@ -340,7 +452,7 @@ internal class KMAnalysisRenderersFactory(
     ): AudioSink = DefaultAudioSink.Builder(context)
         .setEnableFloatOutput(enableFloatOutput)
         .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-        .setAudioProcessors(arrayOf<AudioProcessor>(TeeAudioProcessor(tap)))
+        .setAudioProcessors(arrayOf<AudioProcessor>(TeeAudioProcessor(tap), gainProcessor))
         .build()
 }
 
@@ -355,7 +467,8 @@ internal actual fun createPlatformKMPlayerBackend(config: KMPlayerConfig): KMRes
 
     return try {
         val audioTap = KMAndroidAudioTap()
-        val renderersFactory = KMAnalysisRenderersFactory(context, audioTap)
+        val gainProcessor = KMAndroidGainAudioProcessor()
+        val renderersFactory = KMAnalysisRenderersFactory(context, audioTap, gainProcessor)
         val player = if (Looper.myLooper() == Looper.getMainLooper()) {
             ExoPlayer.Builder(context, renderersFactory).setLooper(Looper.getMainLooper()).build()
         } else {
@@ -381,6 +494,7 @@ internal actual fun createPlatformKMPlayerBackend(config: KMPlayerConfig): KMRes
                 videoAllowed = config.audioOnly != true,
                 initialVideoEnabled = config.audioOnly == false,
                 audioTap = audioTap,
+                gainProcessor = gainProcessor,
             ),
         )
     } catch (error: Throwable) {

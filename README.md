@@ -109,7 +109,7 @@ scope.launch {
 player.pause().getOrThrow()
 player.seekTo(30.seconds).getOrThrow()
 player.play().getOrThrow()
-player.volume = 75.0 // 0..100
+player.volume = 75.0 // 0..1000 (>100 applies software amplification)
 player.muted = false
 player.speed = 1.25
 ```
@@ -267,14 +267,14 @@ when (result) {
 }
 ```
 
-Frames contain `magnitudesDb` in dBFS (-120..0), the sample rate, and bin spacing. `includeWaveform = true` requests mono waveform samples; RMS and peak are nullable when the backend only supplies a spectrum. Treat frame arrays as read-only. Frames start empty and are emitted from decoded audio. One analyzer may be active per player; closing the player closes its analyzer.
+Frames contain `magnitudesDb` in dBFS (-120..0), the sample rate, and bin spacing. `includeWaveform = true` requests mono waveform samples; RMS and peak are nullable when the backend only supplies a spectrum. Treat frame arrays as read-only. Frames start empty and are emitted from decoded audio independently of player volume and mute settings. One analyzer may be active per player; closing the player closes its analyzer.
 
 | Platform | Analysis source | Limits |
 | --- | --- | --- |
 | Android | Media3 decoded PCM tee; FFT off the audio thread | Audio offload disabled during analysis |
 | Linux native / JVM | GStreamer `spectrum` | Plugin required; waveform, RMS, and peak unavailable |
 | Windows native / JVM | Optional Media Foundation PCM effect | Protected streams or unsupported formats may bypass the effect |
-| iOS / macOS native / JVM | AVFoundation tap not implemented | Returns `audio-analysis-unavailable` |
+| iOS / macOS native / JVM | AVFoundation `MTAudioProcessingTap`; FFT off the audio thread | Progressive and cached media (AVFoundation does not invoke taps on HLS streams) |
 | JavaScript / WasmJS | Web Audio `AnalyserNode` | Web Audio support and authorized cross-origin media required |
 
 `fftSize` must be a power of two from 256 to 8192, `updateRateHz` must be 1..60, and `smoothing` must be in [0, 1). Invalid configurations and unsupported analysis features return `KMResult.Failure`.
