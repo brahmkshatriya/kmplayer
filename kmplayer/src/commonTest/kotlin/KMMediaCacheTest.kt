@@ -18,6 +18,8 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 class KMMediaCacheTest {
     @Test
@@ -53,7 +55,7 @@ class KMMediaCacheTest {
         try {
             assertIs<KMResult.Success<Unit>>(player.load(url, playWhenReady = true))
             assertEquals(cache.cached, backend.loaded.single().uri)
-            assertEquals(url, withTimeout(2_000) { player.state.first { it.uri == url } }.uri)
+            assertEquals(url, withTimeout(2.seconds) { player.state.first { it.uri == url } }.uri)
             assertTrue(cache.stored.isEmpty())
         } finally { player.close() }
         assertTrue(cache.closed)
@@ -68,9 +70,9 @@ class KMMediaCacheTest {
         try {
             assertIs<KMResult.Success<Unit>>(player.load(url))
             assertEquals(listOf(cache.cached, url), backend.loaded.map { it.uri })
-            assertEquals(listOf(url), cache.invalidated)
-            withTimeout(2_000) {
-                while (cache.stored.isEmpty()) delay(10)
+            assertEquals(listOf(url to emptyMap()), cache.invalidated)
+            withTimeout(2.seconds) {
+                while (cache.stored.isEmpty()) delay(10.milliseconds)
             }
             assertEquals(listOf(url), cache.stored)
         } finally { player.close() }
@@ -89,16 +91,60 @@ class KMMediaCacheTest {
             assertTrue(cache.stored.isEmpty())
         } finally { player.close() }
     }
+
+    @Test
+    fun passesHeadersToCacheAndStripsHeadersForCachedLocalPlayback() = runBlocking {
+        val url = "https://example.org/protected.mp3"
+        val headers = mapOf("Authorization" to "Bearer secret")
+        val cache = TestMediaCache(cached = "file:///tmp/cached-protected.mp3")
+        val backend = CacheTestBackend()
+        val player = KMPlayer(backend, KMPlayerConfig(), cache)
+        try {
+            assertIs<KMResult.Success<Unit>>(player.load(url, playWhenReady = true, headers = headers))
+            assertEquals(listOf(url to headers), cache.lookups)
+            assertEquals(cache.cached, backend.loaded.single().uri)
+            assertTrue(backend.loaded.single().headers.isEmpty())
+        } finally { player.close() }
+    }
+
+    @Test
+    fun failedCachedLoadWithHeadersRetriesRemoteWithHeadersAndStoresWithHeaders() = runBlocking {
+        val url = "https://example.org/protected.mp3"
+        val headers = mapOf("Authorization" to "Bearer secret", "X-Client" to "echo")
+        val cache = TestMediaCache(cached = "file:///tmp/bad-cached.mp3")
+        val backend = CacheTestBackend(rejectLocalFiles = true)
+        val player = KMPlayer(backend, KMPlayerConfig(), cache)
+        try {
+            assertIs<KMResult.Success<Unit>>(player.load(url, headers = headers))
+            assertEquals(2, backend.loaded.size)
+            assertTrue(backend.loaded[0].headers.isEmpty())
+            assertEquals(headers, backend.loaded[1].headers)
+            assertEquals(listOf(url to headers), cache.invalidated)
+            withTimeout(2.seconds) {
+                while (cache.stored.isEmpty()) delay(10.milliseconds)
+            }
+            assertEquals(listOf(url to headers), cache.storedWithHeaders)
+        } finally { player.close() }
+    }
 }
 
 private class TestMediaCache(val cached: String?) : KMMediaCache {
-    val lookups = mutableListOf<String>()
+    val lookups = mutableListOf<Pair<String, Map<String, String>>>()
     val stored = mutableListOf<String>()
-    val invalidated = mutableListOf<String>()
+    val storedWithHeaders = mutableListOf<Pair<String, Map<String, String>>>()
+    val invalidated = mutableListOf<Pair<String, Map<String, String>>>()
     var closed = false
-    override suspend fun cachedUri(sourceUrl: String): String? { lookups.add(sourceUrl); return cached }
-    override suspend fun store(sourceUrl: String) { stored.add(sourceUrl) }
-    override suspend fun invalidate(sourceUrl: String) { invalidated.add(sourceUrl) }
+    override suspend fun cachedUri(sourceUrl: String, headers: Map<String, String>): String? {
+        lookups.add(sourceUrl to headers)
+        return cached
+    }
+    override suspend fun store(sourceUrl: String, headers: Map<String, String>) {
+        stored.add(sourceUrl)
+        storedWithHeaders.add(sourceUrl to headers)
+    }
+    override suspend fun invalidate(sourceUrl: String, headers: Map<String, String>) {
+        invalidated.add(sourceUrl to headers)
+    }
     override fun close() { closed = true }
 }
 

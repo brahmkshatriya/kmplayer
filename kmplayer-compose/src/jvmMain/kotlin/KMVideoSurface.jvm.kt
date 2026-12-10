@@ -9,7 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.skiaCanvas
 import androidx.compose.ui.layout.Layout
 import dev.brahmkshatriya.kmplayer.KMPlayer
 import dev.brahmkshatriya.kmplayer.KMVideoScale
@@ -42,7 +42,7 @@ internal actual fun PlatformKMVideoSurface(player: KMPlayer, modifier: Modifier,
         val left = (size.width - width) / 2
         val top = (size.height - height) / 2
         drawIntoCanvas { canvas ->
-            val native = canvas.nativeCanvas
+            val native = canvas.skiaCanvas
             native.save()
             native.clipRect(Rect.makeWH(size.width, size.height))
             native.drawImageRect(current, Rect.makeWH(current.width.toFloat(), current.height.toFloat()),

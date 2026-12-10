@@ -13,8 +13,12 @@ import org.freedesktop.gstreamer.event.SeekType
 import org.freedesktop.gstreamer.message.*
 import org.freedesktop.gstreamer.query.SeekingQuery
 import org.freedesktop.gstreamer.lowlevel.GstAPI.GErrorStruct
+import org.freedesktop.gstreamer.lowlevel.GObjectAPI.GOBJECT_API
 import org.freedesktop.gstreamer.lowlevel.GstMessageAPI.GSTMESSAGE_API
+import org.freedesktop.gstreamer.lowlevel.GstStructureAPI.GSTSTRUCTURE_API
+import org.freedesktop.gstreamer.lowlevel.GType
 import org.freedesktop.gstreamer.lowlevel.GlibAPI.GLIB_API
+import com.sun.jna.StringArray
 import com.sun.jna.ptr.PointerByReference
 import java.io.File
 import java.net.URI
@@ -46,16 +50,21 @@ internal class JvmGStreamerKMPlayerBackend(
     @Volatile private var acceptingEvents = false
     @Volatile private var generation = 0L
     @Volatile private var videoEnabled = false
+    @Volatile private var currentHeaders: Map<String, String> = emptyMap()
     private var analyzer: KMGstreamerSpectrumAnalyzer? = null
     private var seekPending = false
     private val pendingEvents = Channel<Pair<Long, () -> Unit>>(Channel.UNLIMITED)
     private val bus = pipeline.bus
     private val samples = AppSink.NEW_SAMPLE { receiveFrame(it, false) }
     private val preroll = AppSink.NEW_PREROLL { receiveFrame(it, true) }
+    private val sourceSetup = PlayBin.SOURCE_SETUP { _, source -> applyHttpHeaders(source) }
+    private val deepElementAdded = Bin.DEEP_ELEMENT_ADDED { _, _, element -> applyHttpHeaders(element) }
 
     init {
         sink.connect(samples)
         sink.connect(preroll)
+        pipeline.connect(sourceSetup)
+        pipeline.connect(deepElementAdded)
         // Capture the generation on the posting thread, before another source can be loaded.
         // Never change pipeline state here: this can be a GStreamer streaming thread.
         bus.setSyncHandler { message ->
@@ -79,7 +88,7 @@ internal class JvmGStreamerKMPlayerBackend(
                 synchronized(lock) {
                     if (!closed && acceptingEvents) refreshProgress()
                 }
-                delay(100)
+                delay(100.milliseconds)
             }
         }
     }
@@ -114,7 +123,7 @@ internal class JvmGStreamerKMPlayerBackend(
             { val buffering = percent < 100
                 mutableState.update { it.copy(isBuffering = buffering) }
                 if (mutableState.value.playWhenReady && !mutableState.value.isLive) {
-                    pipeline.setState(if (buffering) State.PAUSED else State.PLAYING)
+                    pipeline.state = if (buffering) State.PAUSED else State.PLAYING
                 }
             }
         }
@@ -160,9 +169,47 @@ internal class JvmGStreamerKMPlayerBackend(
             mediaStatus = KMMediaStatus.Opening, uri = source.uri, playWhenReady = playWhenReady,
             isBuffering = true, volume = previous.volume, muted = previous.muted, speed = previous.speed,
         )
+        currentHeaders = source.headers.toMap()
         pipeline.setURI(uri)
         acceptingEvents = true
         checkState(pipeline.setState(if (playWhenReady) State.PLAYING else State.PAUSED))
+    }
+
+    private fun applyHttpHeaders(element: Element) {
+        val headers = currentHeaders
+        val propertyNames = runCatching { element.listPropertyNames() }.getOrElse { return }
+        val userAgent = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+        val cookie = headers.entries
+            .filter { it.key.equals("Cookie", ignoreCase = true) }
+            .joinToString("; ") { it.value }
+            .ifEmpty { null }
+        val hasCookiesProp = "cookies" in propertyNames
+        if (hasCookiesProp) {
+            if (cookie != null) {
+                val cookieArray = StringArray(arrayOf(cookie), "UTF-8")
+                GOBJECT_API.g_object_set(element, "cookies", cookieArray, null)
+            } else {
+                GOBJECT_API.g_object_set(element, "cookies", null, null)
+            }
+        }
+        if ("user-agent" in propertyNames && userAgent != null) {
+            element.set("user-agent", userAgent)
+        }
+        if ("extra-headers" in propertyNames) {
+            val extra = headers.filterKeys {
+                !it.equals("User-Agent", ignoreCase = true) && (!hasCookiesProp || !it.equals("Cookie", ignoreCase = true))
+            }
+            if (extra.isEmpty()) {
+                GOBJECT_API.g_object_set(element, "extra-headers", null, null)
+            } else {
+                Structure("headers").use { structure ->
+                    extra.forEach { (name, value) ->
+                        GSTSTRUCTURE_API.gst_structure_set(structure, name, GType.STRING, value, null)
+                    }
+                    GOBJECT_API.g_object_set(element, "extra-headers", structure, null)
+                }
+            }
+        }
     }
 
     override fun play(): KMResult<Unit> = action("gstreamer-play") {
@@ -214,7 +261,7 @@ internal class JvmGStreamerKMPlayerBackend(
     override fun setVolume(volume: Double): KMResult<Unit> = action("gstreamer-volume") {
         if (!volume.isFinite() || volume !in 0.0..KMPlayerMaxVolume)
             return@action failure("invalid-volume", "volume must be between 0 and ${KMPlayerMaxVolume.toInt()}")
-        pipeline.setVolume(volume / 100.0)
+        pipeline.volume = volume / 100.0
         mutableState.update { it.copy(volume = volume) }
         KMResult.Success(Unit)
     }
@@ -297,7 +344,7 @@ internal class JvmGStreamerKMPlayerBackend(
         val frame = if (videoEnabled) mutableFrames.value else null
         mutableState.update { it.copy(
             position = if (seekPending) it.position else position.coerceAtLeast(0).milliseconds,
-            duration = duration.takeIf { it > 0 }?.milliseconds,
+            duration = duration.takeIf { value -> value > 0 }?.milliseconds,
             seekable = seekable, videoWidth = frame?.width, videoHeight = frame?.height,
             isLive = duration < 0 && current.mediaStatus == KMMediaStatus.Ready,
         ) }
@@ -319,6 +366,8 @@ internal class JvmGStreamerKMPlayerBackend(
             analyzer?.close()
             pipeline.stop()
             bus.clearSyncHandler()
+            pipeline.disconnect(sourceSetup)
+            pipeline.disconnect(deepElementAdded)
             sink.disconnect(samples)
             sink.disconnect(preroll)
             bus.dispose()
@@ -340,6 +389,7 @@ internal class JvmGStreamerKMPlayerBackend(
 }
 
 private val gstInitLock = Any()
+private var gstInitialized = false
 
 internal fun createGStreamerKMPlayerBackend(config: KMPlayerConfig): KMResult<KMPlayerBackend> {
     var pipeline: PlayBin? = null
@@ -352,7 +402,12 @@ internal fun createGStreamerKMPlayerBackend(config: KMPlayerConfig): KMResult<KM
         runCatching { spectrum?.dispose() }
     }
     try {
-        synchronized(gstInitLock) { if (!Gst.isInitialized()) Gst.init("KMPlayer") }
+        synchronized(gstInitLock) {
+            if (!gstInitialized) {
+                Gst.init(Version.of(1, 10), "KMPlayer")
+                gstInitialized = true
+            }
+        }
         fun available(name: String): Boolean = ElementFactory.find(name)?.use { true } ?: false
         val hls = (available("hlsdemux2") || available("hlsdemux")) &&
             (available("souphttpsrc") || available("curlhttpsrc"))

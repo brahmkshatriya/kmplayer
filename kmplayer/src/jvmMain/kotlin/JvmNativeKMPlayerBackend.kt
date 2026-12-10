@@ -44,6 +44,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
     private var frameWidth = 0
     private var frameHeight = 0
     private var sourceLoaded = false
+    private var currentHeaders: Map<String, String> = emptyMap()
     private var pendingRestore: Duration? = null
     private var pendingSeek: Pair<Long, Long>? = null
     private var nextProgressNanos = 0L
@@ -83,7 +84,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
                         if (videoEnabled && sourceLoaded) captureVideo(player)
                     }
                 } catch (error: Exception) { reportError("native-playback", error.message ?: "Native playback failed") }
-                delay(if (videoEnabled && sourceLoaded) 16 else if (analyzer != null) 25 else 100)
+                delay(if (videoEnabled && sourceLoaded) 16.milliseconds else if (analyzer != null) 25.milliseconds else 100.milliseconds)
             }
         }
         KMResult.Success(Unit)
@@ -106,14 +107,16 @@ internal class JvmNativeKMPlayerBackend private constructor(
         // notifications from the old source cannot be attributed to the new source.
         val next = newHandle() ?: return@action failure("native-player-create", nativeError())
         val previous = mutableState.value
+        val headers = source.headers.toMap()
         val configured = configure(next, previous)
-        if (configured is KMResult.Failure || bridge.player_load(next, uri, 0) == 0) {
+        if (configured is KMResult.Failure || loadBridge(next, uri, headers) == 0) {
             bridge.player_destroy(next)
-            return@action if (configured is KMResult.Failure) configured else failure("native-load", "$kind rejected the media source")
+            return@action (configured as? KMResult.Failure) ?: failure("native-load", "$kind rejected the media source")
         }
         val old = handle
         handle = next
         old?.let(bridge::player_destroy)
+        currentHeaders = headers
         analyzer?.reset()
         sourceLoaded = false
         pendingRestore = null
@@ -237,10 +240,10 @@ internal class JvmNativeKMPlayerBackend private constructor(
         if (next == null) { videoEnabled = !enabled; return@action failure("native-video-mode", nativeError()) }
         val settings = configure(next, snapshot)
         val uri = snapshot.uri
-        if (settings is KMResult.Failure || (uri != null && bridge.player_load(next, uri, 0) == 0)) {
+        if (settings is KMResult.Failure || (uri != null && loadBridge(next, uri, currentHeaders) == 0)) {
             bridge.player_destroy(next)
             videoEnabled = !enabled
-            return@action if (settings is KMResult.Failure) settings else failure("native-video-mode", "Could not restore the source after changing video mode")
+            return@action (settings as? KMResult.Failure) ?: failure("native-video-mode", "Could not restore the source after changing video mode")
         }
         val old = handle
         handle = next
@@ -316,12 +319,12 @@ internal class JvmNativeKMPlayerBackend private constructor(
         if (!seeking) pendingSeek = null
         mutableState.update { it.copy(
             position = if (seeking || pendingRestore != null) it.position else position.milliseconds,
-            duration = bridge.player_duration_ms(player).takeIf { it > 0 }?.milliseconds,
-            bufferedPosition = bridge.player_buffered_end_ms(player).takeIf { it >= 0 }?.milliseconds,
+            duration = bridge.player_duration_ms(player).takeIf { value -> value > 0 }?.milliseconds,
+            bufferedPosition = bridge.player_buffered_end_ms(player).takeIf { value -> value >= 0 }?.milliseconds,
             seekable = bridge.player_is_seekable(player) != 0,
             isLive = sourceLoaded && bridge.player_is_live(player) != 0,
-            videoWidth = if (videoEnabled) bridge.player_video_width(player).takeIf { it > 0 } else null,
-            videoHeight = if (videoEnabled) bridge.player_video_height(player).takeIf { it > 0 } else null,
+            videoWidth = if (videoEnabled) bridge.player_video_width(player).takeIf { value -> value > 0 } else null,
+            videoHeight = if (videoEnabled) bridge.player_video_height(player).takeIf { value -> value > 0 } else null,
         ) }
     }
 
@@ -358,7 +361,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         scope.cancel()
-        try {
+        dispatcher.use {
             execute {
                 analyzer?.close(); analyzer = null
                 handle?.let(bridge::player_destroy); handle = null
@@ -366,7 +369,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
                 mutableFrames.value = null
                 mutableState.update { it.copy(mediaStatus = KMMediaStatus.Released, playWhenReady = false, isBuffering = false) }
             }
-        } finally { dispatcher.close() }
+        }
     }
 
     private fun <T> execute(block: () -> T): T {
@@ -380,6 +383,14 @@ internal class JvmNativeKMPlayerBackend private constructor(
         return try { execute { if (closed.get()) released() else block() } }
         catch (error: RejectedExecutionException) { released() }
         catch (error: Exception) { failure("native-player", error.message ?: "$kind operation failed") }
+    }
+
+    private fun loadBridge(player: Pointer, uri: String, headers: Map<String, String>): Int {
+        if (headers.isEmpty()) return bridge.player_load(player, uri, 0)
+        val entries = headers.entries.toList()
+        val names = entries.map { it.key }.toTypedArray()
+        val values = entries.map { it.value }.toTypedArray()
+        return bridge.player_load_with_headers(player, uri, names, values, entries.size, 0)
     }
 
     private fun nativeError(): String = errorBytes.takeWhile { it != 0.toByte() }.toByteArray().toString(Charsets.UTF_8).ifBlank { "$kind operation failed" }

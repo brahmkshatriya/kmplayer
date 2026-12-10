@@ -6,6 +6,7 @@
 Kotlin Multiplatform audio and video playback using each operating system's media stack. One API for Android, iOS, macOS, Windows, Linux, JVM, JavaScript, and WasmJS.
 
 - Playback controls, seeking, buffering state, and completion/error events through Kotlin flows.
+- Custom HTTP request headers for progressive and HLS streams across all platforms.
 - HLS playback, checked when the player is created.
 - Optional Compose video surfaces with `Fit`, `Crop`, and `Fill` scaling.
 - Persistent caching for finite HTTP(S) media, enabled by default.
@@ -13,7 +14,7 @@ Kotlin Multiplatform audio and video playback using each operating system's medi
 
 Your app owns playlists, queue transitions, and the background playback lifecycle.
 
-[Setup](#setup) · [Compose](#compose-video) · [Playback](#playback-and-state) · [Platforms](#platform-support) · [Caching](#persistent-media-caching) · [Audio analysis](#audio-spectrum-analysis) · [Building](#building-from-source) · [Publishing](#publishing)
+[Setup](#setup) · [Compose](#compose-video) · [Playback](#playback-and-state) · [Custom headers](#custom-http-headers) · [Platforms](#platform-support) · [Caching](#persistent-media-caching) · [Audio analysis](#audio-spectrum-analysis) · [Building](#building-from-source) · [Publishing](#publishing)
 
 ## Setup
 
@@ -146,6 +147,29 @@ when (val result = player.load(url, playWhenReady = true)) {
 
 A successful `load()` accepts the request; later decoding or network failures can arrive through `PlaybackError` and `state.error`. Property assignments such as `player.volume = 75.0` throw if rejected; `setVolume()`, `setMuted()`, and `setSpeed()` return `KMResult` instead.
 
+### Custom HTTP headers
+
+Pass custom request headers to `load()` or on `KMMediaSource`:
+
+```kotlin
+player.load(
+    uri = "https://example.com/private/master.m3u8",
+    playWhenReady = true,
+    headers = mapOf(
+        "Authorization" to "Bearer <token>",
+        "Referer" to "https://example.com",
+    ),
+).getOrThrow()
+```
+
+Header names and values are validated on construction (no blank names, `:`, control characters, or `\r`/`\n`/`\u0000`). Check `player.capabilities.customHeaders` to query backend support.
+
+- **Android (Media3/ExoPlayer):** applied through the HTTP data source (`DefaultHttpDataSource.Factory`), including HLS playlists and segments.
+- **iOS / macOS (AVFoundation):** forwarded via `AVURLAssetHTTPHeaderFieldsKey`.
+- **Linux (GStreamer):** forwarded via `souphttpsrc`/`curlhttpsrc` `extra-headers` (and `user-agent` when `User-Agent` is set).
+- **Windows (Media Foundation):** streamed through a custom WinHTTP-backed `IMFByteStream` that attaches the headers on media requests.
+- **Browser (JS / WasmJS):** progressive HTTP(S) sources with headers are fetched via `fetch()` into a managed object URL (revoked on next load or `close()`), and HLS sources route through `hls.js` `xhrSetup`. Target origins must permit the headers via CORS, and browser-forbidden headers (such as `Origin`, `Referer`, or `Cookie`) remain governed by the Fetch/XHR specification.
+
 ### HLS and video policy
 
 `KMPlayerConfig(requireHls = true)` is the default. Creation returns `hls-unavailable` if the runtime lacks HLS support. For applications that only play other formats, use `requireHls = false`. Sources ending in `.m3u8` or using an HLS MIME type are detected automatically; `KMMediaSourceType.Hls` handles URLs without that information.
@@ -216,7 +240,7 @@ Browser media must satisfy CORS rules where applicable. Persistent browser cachi
 
 ## Persistent media caching
 
-Finite HTTP(S) media is cached automatically. On a miss, playback uses the original URL while a background download fills the cache. A later load can use the complete cached file, including offline playback. `state.uri` continues to expose the requested URL. Cache failures allow normal streaming, and an unusable cached file falls back to the original URL.
+Finite HTTP(S) media is cached automatically. Cache keys include both the URL and normalized request headers, and background cache downloads forward `KMMediaSource.headers`. On a miss, playback uses the original URL while a background download fills the cache. A later load can use the complete cached file, including offline playback. `state.uri` continues to expose the requested URL. Cache failures allow normal streaming, and an unusable cached file falls back to the original URL.
 
 Defaults are **256 MiB total** and **48 MiB per file**:
 

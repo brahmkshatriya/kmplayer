@@ -31,6 +31,7 @@ import dev.brahmkshatriya.kmplayer.mediafoundation.kmplayer_mf_player_has_hls
 import dev.brahmkshatriya.kmplayer.mediafoundation.kmplayer_mf_player_is_live
 import dev.brahmkshatriya.kmplayer.mediafoundation.kmplayer_mf_player_is_seekable
 import dev.brahmkshatriya.kmplayer.mediafoundation.kmplayer_mf_player_load
+import dev.brahmkshatriya.kmplayer.mediafoundation.kmplayer_mf_player_load_with_headers
 import dev.brahmkshatriya.kmplayer.mediafoundation.kmplayer_mf_player_pause
 import dev.brahmkshatriya.kmplayer.mediafoundation.kmplayer_mf_player_play
 import dev.brahmkshatriya.kmplayer.mediafoundation.kmplayer_mf_player_poll_event
@@ -45,14 +46,18 @@ import dev.brahmkshatriya.kmplayer.mediafoundation.kmplayer_mf_player_set_volume
 import dev.brahmkshatriya.kmplayer.mediafoundation.kmplayer_mf_player_stop
 import dev.brahmkshatriya.kmplayer.mediafoundation.kmplayer_mf_player_video_height
 import dev.brahmkshatriya.kmplayer.mediafoundation.kmplayer_mf_player_video_width
+import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointer
+import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
+import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.cstr
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
@@ -87,6 +92,7 @@ internal class MediaFoundationKMPlayerBackend(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var closed = false
     private var videoEnabled: Boolean = initialVideoEnabled
+    private var currentHeaders: Map<String, String> = emptyMap()
     private var pendingSeekMs: Long? = null
     private var resumeAfterReconfigure: Boolean = false
     private var analyzer: KMPcmSpectrumAnalyzer? = null
@@ -115,7 +121,7 @@ internal class MediaFoundationKMPlayerBackend(
     )
 
     internal val engineHandle: ULong
-        get() = kmplayer_mf_player_engine(handle).toULong()
+        get() = kmplayer_mf_player_engine(handle)
 
     internal fun renderBgra(
         pixels: COpaquePointer,
@@ -140,7 +146,7 @@ internal class MediaFoundationKMPlayerBackend(
             // PCM needs frequent draining; metadata only needs the usual
             // 100ms cadence to avoid excess native calls during FFT capture.
             if (analyzer == null || progressTick++ % 4 == 0) refreshProgress()
-            delay(if (analyzer != null) 25 else 100)
+            delay(if (analyzer != null) 25.milliseconds else 100.milliseconds)
         }
     }
 
@@ -159,11 +165,13 @@ internal class MediaFoundationKMPlayerBackend(
         }
     }
 
-    override suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> = memScoped {
-        if (closed) return@memScoped failure("released", "KMPlayer has been released")
+    override suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> {
+        if (closed) return failure("released", "KMPlayer has been released")
         analyzer?.reset()
-        val ok = kmplayer_mf_player_load(handle, source.uri.cstr.ptr, if (playWhenReady) 1 else 0)
-        if (ok == 0) return@memScoped failure("media-foundation-load", "Media Foundation rejected the media source")
+        val headers = source.headers.toMap()
+        val ok = loadNative(handle, source.uri, headers, playWhenReady)
+        if (ok == 0) return failure("media-foundation-load", "Media Foundation rejected the media source")
+        currentHeaders = headers
         val previous = mutableState.value
         mutableState.value = KMPlayerState(
             mediaStatus = KMMediaStatus.Opening,
@@ -173,7 +181,28 @@ internal class MediaFoundationKMPlayerBackend(
             muted = previous.muted,
             uri = source.uri,
         )
-        KMResult.Success(Unit)
+        return KMResult.Success(Unit)
+    }
+
+    private fun loadNative(
+        target: CPointer<kmplayer_mf_player>,
+        uri: String,
+        headers: Map<String, String>,
+        playWhenReady: Boolean,
+    ): Int = memScoped {
+        val readyFlag = if (playWhenReady) 1 else 0
+        if (headers.isEmpty()) {
+            kmplayer_mf_player_load(target, uri.cstr.ptr, readyFlag)
+        } else {
+            val entries = headers.entries.toList()
+            val names = allocArray<CPointerVar<ByteVar>>(entries.size)
+            val values = allocArray<CPointerVar<ByteVar>>(entries.size)
+            entries.forEachIndexed { index, (name, value) ->
+                names[index] = name.cstr.ptr
+                values[index] = value.cstr.ptr
+            }
+            kmplayer_mf_player_load_with_headers(target, uri.cstr.ptr, names, values, entries.size, readyFlag)
+        }
     }
 
     override fun play(): KMResult<Unit> = nativeAction("media-foundation-play") {
@@ -262,9 +291,7 @@ internal class MediaFoundationKMPlayerBackend(
         if (uri != null) {
             pendingSeekMs = snapshot.position.inWholeMilliseconds.coerceAtLeast(0L)
             resumeAfterReconfigure = snapshot.playWhenReady
-            memScoped {
-                kmplayer_mf_player_load(handle, uri.cstr.ptr, 0)
-            }
+            loadNative(handle, uri, currentHeaders, playWhenReady = false)
             mutableState.update { it.copy(isBuffering = true, videoWidth = null, videoHeight = null) }
         }
         kmplayer_mf_player_destroy(previous)
@@ -297,7 +324,7 @@ internal class MediaFoundationKMPlayerBackend(
         mutableState.update {
             it.copy(
                 position = position.coerceAtLeast(0L).milliseconds,
-                bufferedPosition = buffered.takeIf { it >= 0L }?.milliseconds,
+                bufferedPosition = buffered.takeIf { value -> value >= 0L }?.milliseconds,
                 duration = duration.takeIf { value -> value >= 0L }?.milliseconds,
                 seekable = kmplayer_mf_player_is_seekable(handle) != 0,
                 isLive = kmplayer_mf_player_is_live(handle) != 0,

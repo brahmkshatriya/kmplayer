@@ -21,7 +21,7 @@ val buildJvmWindows = tasks.register<Exec>("buildJvmNativeBridgeWindowsX64") {
         val common = listOf("-shared", "-std=c++17", "-O2", "-DKMPLAYER_MF_SHARED", "-D_WIN32_WINNT=0x0A00",
             "-DWINVER=0x0A00", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-I${jvmNativeIncludes.absolutePath}",
             jvmNativeSource.resolve("kmplayer_mf_bridge.cpp").absolutePath)
-        val libraries = listOf("-lmfplat", "-lmfuuid", "-lole32", "-loleaut32", "-ld3d11", "-ldxgi", "-luuid")
+        val libraries = listOf("-lmfplat", "-lmfuuid", "-lole32", "-loleaut32", "-ld3d11", "-ldxgi", "-luuid", "-lwinhttp", "-lws2_32")
         val override = providers.environmentVariable("KMPLAYER_JVM_WINDOWS_X64_CXX").orNull?.trim()?.split(Regex("\\s+"))
         val compiler = override ?: if (jvmBridgeHost.contains("windows")) listOf("g++") else {
             check(jvmNativeLlvm?.isFile == true && jvmNativeMingw.isDirectory) {

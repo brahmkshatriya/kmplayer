@@ -28,7 +28,7 @@ internal class KMPcmSpectrumAnalyzer(
     private val mutableFrames = MutableStateFlow<KMAudioFrame?>(null)
     override val frames: StateFlow<KMAudioFrame?> = mutableFrames
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private data class Chunk(val generation: Int, val sampleRateHz: Int, val samples: FloatArray)
+    private class Chunk(val generation: Int, val sampleRateHz: Int, val samples: FloatArray)
     private val pending = Channel<Chunk>(Channel.CONFLATED)
     @Volatile private var stopped = false
     @Volatile private var generation = 0

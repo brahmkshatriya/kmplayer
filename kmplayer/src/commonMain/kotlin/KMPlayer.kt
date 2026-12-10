@@ -48,11 +48,31 @@ public enum class KMVideoScale {
     Fill,
 }
 
+internal fun validateMediaHeaders(headers: Map<String, String>) {
+    headers.forEach { (name, value) ->
+        require(name.isNotBlank()) { "Header name must not be blank" }
+        require(
+            name.none {
+                it == ':' || it == '\r' || it == '\n' || it == '\u0000' ||
+                    it.code <= 0x20 || it.code >= 0x7f
+            },
+        ) { "Invalid HTTP header name: $name" }
+        require(value.none { it == '\r' || it == '\n' || it == '\u0000' }) {
+            "Invalid HTTP header value for $name"
+        }
+    }
+}
+
 public data class KMMediaSource(
     val uri: String,
     val mimeType: String? = null,
     val type: KMMediaSourceType = KMMediaSourceType.Auto,
+    val headers: Map<String, String> = emptyMap(),
 ) {
+    init {
+        validateMediaHeaders(headers)
+    }
+
     public val isHls: Boolean
         get() = type == KMMediaSourceType.Hls ||
             mimeType.equals("application/vnd.apple.mpegurl", ignoreCase = true) ||
@@ -69,6 +89,7 @@ public data class KMPlayerCapabilities(
     val playbackRate: Boolean = true,
     val nativeVideoSurface: Boolean = true,
     val maxVolume: Double = KMPlayerMaxVolume,
+    val customHeaders: Boolean = true,
 )
 
 public data class KMPlayerState(
@@ -217,25 +238,30 @@ public class KMPlayer internal constructor(
         playWhenReady: Boolean = false,
         mimeType: String? = null,
         type: KMMediaSourceType = KMMediaSourceType.Auto,
-    ): KMResult<Unit> = load(KMMediaSource(uri, mimeType, type), playWhenReady)
+        headers: Map<String, String> = emptyMap(),
+    ): KMResult<Unit> = load(KMMediaSource(uri, mimeType, type, headers), playWhenReady)
 
     public suspend fun load(source: KMMediaSource, playWhenReady: Boolean = false): KMResult<Unit> {
         // HLS may consist of playlists and multiple segments: never cache it as a single file.
         val cache = mediaCache?.takeIf {
             !source.isHls && (source.uri.startsWith("https://") || source.uri.startsWith("http://"))
         }
-        val localUri = cache?.cachedUri(source.uri)
+        val requestHeaders = source.headers.toMap()
+        val localUri = cache?.cachedUri(source.uri, requestHeaders)
         if (localUri != null) {
             localUriMapping.value = localUri to source.uri
-            val cachedResult = platformBackend.load(source.copy(uri = localUri), playWhenReady)
+            val cachedResult = platformBackend.load(
+                source.copy(uri = localUri, headers = emptyMap()),
+                playWhenReady,
+            )
             if (cachedResult is KMResult.Success) return cachedResult
             // A cached file may be unsupported or damaged; retry the original URL.
-            cache.invalidate(source.uri)
+            cache.invalidate(source.uri, requestHeaders)
         }
         localUriMapping.value = null
         val result = platformBackend.load(source, playWhenReady)
         if (result is KMResult.Success && cache != null) {
-            cacheScope.launch { cache.store(source.uri) }
+            cacheScope.launch { cache.store(source.uri, requestHeaders) }
         }
         return result
     }
@@ -267,7 +293,7 @@ public class KMPlayer internal constructor(
     /**
      * Registers a video surface with this player.
      *
-     * Compose's [KMVideoSurface] does this automatically. Custom/native video integrations
+     * Compose's `KMVideoSurface` does this automatically. Custom/native video integrations
      * should keep the returned registration alive while their surface is attached.
      */
     public fun registerVideoSurface(): KMResult<KMVideoSurfaceRegistration> {

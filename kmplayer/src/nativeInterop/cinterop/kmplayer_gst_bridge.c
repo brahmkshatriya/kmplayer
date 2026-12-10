@@ -30,6 +30,12 @@ struct kmplayer_gst_player {
     float spectrum_peak;
     GstSample *last_sample;
     double speed;
+    GMutex header_lock;
+    GstStructure *extra_headers;
+    gchar *user_agent;
+    gchar *cookie;
+    gulong source_setup_handler;
+    gulong deep_element_handler;
 };
 
 static void kmplayer_copy_message(char *destination, size_t size, const char *source) {
@@ -43,6 +49,106 @@ static int kmplayer_has_element(const char *name) {
     if (!factory) return 0;
     gst_object_unref(factory);
     return 1;
+}
+
+static void kmplayer_gst_configure_http_element(kmplayer_gst_player *player, GstElement *element) {
+    if (!player || !element) return;
+    GObjectClass *klass = G_OBJECT_GET_CLASS(element);
+    if (!klass) return;
+    GParamSpec *extra_spec = g_object_class_find_property(klass, "extra-headers");
+    GParamSpec *ua_spec = g_object_class_find_property(klass, "user-agent");
+    GParamSpec *cookies_spec = g_object_class_find_property(klass, "cookies");
+    if (!extra_spec && !ua_spec && !cookies_spec) return;
+
+    const int has_cookies_prop = cookies_spec && G_PARAM_SPEC_VALUE_TYPE(cookies_spec) == G_TYPE_STRV;
+
+    g_mutex_lock(&player->header_lock);
+    if (has_cookies_prop) {
+        if (player->cookie != NULL) {
+            const gchar *cookies[2] = { player->cookie, NULL };
+            g_object_set(G_OBJECT(element), "cookies", cookies, NULL);
+        } else {
+            g_object_set(G_OBJECT(element), "cookies", NULL, NULL);
+        }
+    }
+    if (extra_spec && G_PARAM_SPEC_VALUE_TYPE(extra_spec) == GST_TYPE_STRUCTURE) {
+        if (!has_cookies_prop && player->cookie != NULL) {
+            GstStructure *combined = player->extra_headers
+                ? gst_structure_copy(player->extra_headers)
+                : gst_structure_new_empty("headers");
+            if (combined) {
+                GValue gval = G_VALUE_INIT;
+                g_value_init(&gval, G_TYPE_STRING);
+                g_value_set_string(&gval, player->cookie);
+                gst_structure_set_value(combined, "Cookie", &gval);
+                g_value_unset(&gval);
+                g_object_set(G_OBJECT(element), "extra-headers", combined, NULL);
+                gst_structure_free(combined);
+            }
+        } else {
+            g_object_set(G_OBJECT(element), "extra-headers", player->extra_headers, NULL);
+        }
+    }
+    if (ua_spec && G_PARAM_SPEC_VALUE_TYPE(ua_spec) == G_TYPE_STRING && player->user_agent != NULL) {
+        g_object_set(G_OBJECT(element), "user-agent", player->user_agent, NULL);
+    }
+    g_mutex_unlock(&player->header_lock);
+}
+
+static void kmplayer_gst_on_source_setup(GstElement *playbin, GstElement *source, gpointer data) {
+    (void)playbin;
+    kmplayer_gst_configure_http_element((kmplayer_gst_player *)data, source);
+}
+
+static void kmplayer_gst_on_deep_element_added(GstBin *bin, GstBin *sub_bin, GstElement *element, gpointer data) {
+    (void)bin;
+    (void)sub_bin;
+    kmplayer_gst_configure_http_element((kmplayer_gst_player *)data, element);
+}
+
+static void kmplayer_gst_replace_headers(
+    kmplayer_gst_player *player,
+    const char *const *header_names,
+    const char *const *header_values,
+    int header_count
+) {
+    GstStructure *next_headers = NULL;
+    gchar *next_ua = NULL;
+    gchar *next_cookie = NULL;
+    for (int i = 0; i < header_count; ++i) {
+        const char *name = header_names ? header_names[i] : NULL;
+        const char *value = header_values ? header_values[i] : NULL;
+        if (!name || !name[0] || !value) continue;
+        if (g_ascii_strcasecmp(name, "User-Agent") == 0) {
+            g_free(next_ua);
+            next_ua = g_strdup(value);
+        } else if (g_ascii_strcasecmp(name, "Cookie") == 0) {
+            if (!next_cookie) {
+                next_cookie = g_strdup(value);
+            } else {
+                gchar *joined = g_strconcat(next_cookie, "; ", value, NULL);
+                g_free(next_cookie);
+                next_cookie = joined;
+            }
+        } else {
+            if (!next_headers) next_headers = gst_structure_new_empty("headers");
+            if (next_headers) {
+                GValue gval = G_VALUE_INIT;
+                g_value_init(&gval, G_TYPE_STRING);
+                g_value_set_string(&gval, value);
+                gst_structure_set_value(next_headers, name, &gval);
+                g_value_unset(&gval);
+            }
+        }
+    }
+    g_mutex_lock(&player->header_lock);
+    if (player->extra_headers) gst_structure_free(player->extra_headers);
+    if (player->user_agent) g_free(player->user_agent);
+    if (player->cookie) g_free(player->cookie);
+    player->extra_headers = next_headers;
+    player->user_agent = next_ua;
+    player->cookie = next_cookie;
+    g_mutex_unlock(&player->header_lock);
 }
 
 static GstElement *kmplayer_gst_analysis_filter(kmplayer_gst_player *player) {
@@ -147,6 +253,11 @@ kmplayer_gst_player *kmplayer_gst_player_create(int audio_only, char *error_mess
         free(player);
         return NULL;
     }
+    g_mutex_init(&player->header_lock);
+    player->source_setup_handler = g_signal_connect(
+        player->playbin, "source-setup", G_CALLBACK(kmplayer_gst_on_source_setup), player);
+    player->deep_element_handler = g_signal_connect(
+        player->playbin, "deep-element-added", G_CALLBACK(kmplayer_gst_on_deep_element_added), player);
     player->bus = gst_element_get_bus(player->playbin);
 
     // Optional filters only post analysis messages while an analyzer is active.
@@ -190,20 +301,53 @@ kmplayer_gst_player *kmplayer_gst_player_create(int audio_only, char *error_mess
 
 void kmplayer_gst_player_destroy(kmplayer_gst_player *player) {
     if (!player) return;
-    gst_element_set_state(player->playbin, GST_STATE_NULL);
+    if (player->playbin) {
+        if (player->source_setup_handler) {
+            g_signal_handler_disconnect(player->playbin, player->source_setup_handler);
+            player->source_setup_handler = 0;
+        }
+        if (player->deep_element_handler) {
+            g_signal_handler_disconnect(player->playbin, player->deep_element_handler);
+            player->deep_element_handler = 0;
+        }
+        gst_element_set_state(player->playbin, GST_STATE_NULL);
+    }
+    g_mutex_lock(&player->header_lock);
+    if (player->extra_headers) {
+        gst_structure_free(player->extra_headers);
+        player->extra_headers = NULL;
+    }
+    if (player->user_agent) {
+        g_free(player->user_agent);
+        player->user_agent = NULL;
+    }
+    if (player->cookie) {
+        g_free(player->cookie);
+        player->cookie = NULL;
+    }
+    g_mutex_unlock(&player->header_lock);
+    g_mutex_clear(&player->header_lock);
     if (player->last_sample) gst_sample_unref(player->last_sample);
     if (player->bus) gst_object_unref(player->bus);
     if (player->playbin) gst_object_unref(player->playbin);
     free(player);
 }
 
-int kmplayer_gst_player_load(kmplayer_gst_player *player, const char *uri, int play_when_ready) {
+int kmplayer_gst_player_load_with_headers(
+    kmplayer_gst_player *player,
+    const char *uri,
+    const char *const *header_names,
+    const char *const *header_values,
+    int header_count,
+    int play_when_ready
+) {
     if (!player || !uri) return 0;
     gst_element_set_state(player->playbin, GST_STATE_NULL);
     if (player->last_sample) {
         gst_sample_unref(player->last_sample);
         player->last_sample = NULL;
     }
+    kmplayer_gst_replace_headers(player, header_names, header_values, header_count);
     g_object_set(G_OBJECT(player->playbin), "uri", uri, NULL);
     player->speed = 1.0;
     GstStateChangeReturn result = gst_element_set_state(
@@ -211,6 +355,10 @@ int kmplayer_gst_player_load(kmplayer_gst_player *player, const char *uri, int p
         play_when_ready ? GST_STATE_PLAYING : GST_STATE_PAUSED
     );
     return result != GST_STATE_CHANGE_FAILURE;
+}
+
+int kmplayer_gst_player_load(kmplayer_gst_player *player, const char *uri, int play_when_ready) {
+    return kmplayer_gst_player_load_with_headers(player, uri, NULL, NULL, 0, play_when_ready);
 }
 
 int kmplayer_gst_player_play(kmplayer_gst_player *player) {
@@ -231,11 +379,16 @@ int kmplayer_gst_player_stop(kmplayer_gst_player *player) {
 int kmplayer_gst_player_seek_ms(kmplayer_gst_player *player, int64_t position_ms) {
     if (!player) return 0;
     if (position_ms < 0) position_ms = 0;
-    return gst_element_seek_simple(
+    double rate = player->speed > 0.0 ? player->speed : 1.0;
+    return gst_element_seek(
         player->playbin,
+        rate,
         GST_FORMAT_TIME,
-        GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
-        (gint64)position_ms * GST_MSECOND
+        GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE,
+        GST_SEEK_TYPE_SET,
+        (gint64)position_ms * GST_MSECOND,
+        GST_SEEK_TYPE_NONE,
+        GST_CLOCK_TIME_NONE
     );
 }
 

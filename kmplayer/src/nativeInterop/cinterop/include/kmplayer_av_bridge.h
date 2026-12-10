@@ -10,6 +10,14 @@ int kmplayer_av_player_bridge_version(void);
 kmplayer_av_player *kmplayer_av_player_create(int audio_only, char *error, size_t size);
 void kmplayer_av_player_destroy(kmplayer_av_player *player);
 int kmplayer_av_player_load(kmplayer_av_player *player, const char *uri, int play_when_ready);
+int kmplayer_av_player_load_with_headers(
+    kmplayer_av_player *player,
+    const char *uri,
+    const char *const *header_names,
+    const char *const *header_values,
+    int header_count,
+    int play_when_ready
+);
 int kmplayer_av_player_play(kmplayer_av_player *player);
 int kmplayer_av_player_pause(kmplayer_av_player *player);
 int kmplayer_av_player_stop(kmplayer_av_player *player);

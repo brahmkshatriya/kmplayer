@@ -14,6 +14,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 class KMAudioAnalyzerTest {
     @Test
@@ -61,7 +62,7 @@ class KMAudioAnalyzerTest {
             }
             analyzer.offer(samples, 8192)
             val frame = withContext(Dispatchers.Default) {
-                withTimeout(4000) { analyzer.frames.filterNotNull().first() }
+                withTimeout(4.seconds) { analyzer.frames.filterNotNull().first() }
             }
             assertEquals(8f, frame.frequencyResolutionHz)
             assertTrue(frame.magnitudesDb[16] > -5f)
@@ -86,7 +87,7 @@ class KMAudioAnalyzerTest {
             }
             analyzer.offer(samples, 8192)
             val frame = withContext(Dispatchers.Default) {
-                withTimeout(4000) { analyzer.frames.filterNotNull().first() }
+                withTimeout(4.seconds) { analyzer.frames.filterNotNull().first() }
             }
             assertEquals(-7.99f, frame.magnitudesDb[4], absoluteTolerance = 0.02f)
             assertEquals(-15.34f, frame.magnitudesDb[5], absoluteTolerance = 0.02f)

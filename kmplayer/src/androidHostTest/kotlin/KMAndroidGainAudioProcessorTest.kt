@@ -17,6 +17,7 @@ import kotlin.math.sin
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 class KMAndroidGainAudioProcessorTest {
     private fun configureProcessor(encoding: Int, channelCount: Int = 1): KMAndroidGainAudioProcessor =
@@ -164,7 +165,7 @@ class KMAndroidGainAudioProcessorTest {
             flush(AudioProcessor.StreamMetadata.DEFAULT)
         }
         val gainProcessor = configureProcessor(C.ENCODING_PCM_16BIT).apply { gain = 1.5f }
-        try {
+        analyzer.use {
             val buffer = ByteBuffer.allocateDirect(1024).order(ByteOrder.nativeOrder())
             for (i in 0 until 512) {
                 val sample = (0.5 * 32_768.0 * sin(2.0 * PI * 8.0 * i / 256.0)).toInt().toShort()
@@ -185,11 +186,9 @@ class KMAndroidGainAudioProcessorTest {
             assertTrue(boostedPeak > 23_000, "Expected 1.5x boosted PCM peak > 23000, was $boostedPeak")
 
             val frame = withContext(Dispatchers.Default) {
-                withTimeout(4_000) { analyzer.frames.filterNotNull().first() }
+                withTimeout(4.seconds) { analyzer.frames.filterNotNull().first() }
             }
             assertEquals(0.5f, checkNotNull(frame.peak), absoluteTolerance = 0.02f)
-        } finally {
-            analyzer.close()
         }
     }
 }

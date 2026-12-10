@@ -206,8 +206,25 @@ void kmplayer_av_player_destroy(kmplayer_av_player *handle) {
         } });
     }
 }
-int kmplayer_av_player_load(kmplayer_av_player *handle, const char *uri, int play_when_ready) {
+int kmplayer_av_player_load_with_headers(
+    kmplayer_av_player *handle,
+    const char *uri,
+    const char *const *header_names,
+    const char *const *header_values,
+    int header_count,
+    int play_when_ready
+) {
     KM_READ(int, 0,
+        NSMutableDictionary<NSString *, NSString *> *headers = nil;
+        if (header_count > 0 && header_names && header_values) {
+            headers = [NSMutableDictionary dictionaryWithCapacity:(NSUInteger)header_count];
+            for (int index = 0; index < header_count; ++index) {
+                if (!header_names[index] || !header_names[index][0] || !header_values[index]) continue;
+                NSString *name = [NSString stringWithUTF8String:header_names[index]];
+                NSString *value = [NSString stringWithUTF8String:header_values[index]];
+                if (name && value) headers[name] = value;
+            }
+        }
         NSString *text = uri ? [NSString stringWithUTF8String:uri] : nil;
         NSURL *url = text ? [NSURL URLWithString:text] : nil;
         if (url && url.scheme) {
@@ -215,7 +232,9 @@ int kmplayer_av_player_load(kmplayer_av_player *handle, const char *uri, int pla
             [owner removeItem];
             [owner.events removeAllObjects];
             owner.playRequested = play_when_ready != 0;
-            AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
+            AVPlayerItem *item = headers.count > 0
+                ? [AVPlayerItem playerItemWithAsset:[AVURLAsset URLAssetWithURL:url options:@{@"AVURLAssetHTTPHeaderFieldsKey": headers}]]
+                : [AVPlayerItem playerItemWithURL:url];
             owner.item = item;
             if (!owner.audioOnly) {
                 owner.output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:
@@ -250,6 +269,9 @@ int kmplayer_av_player_load(kmplayer_av_player *handle, const char *uri, int pla
             result = 1;
         }
     );
+}
+int kmplayer_av_player_load(kmplayer_av_player *handle, const char *uri, int play_when_ready) {
+    return kmplayer_av_player_load_with_headers(handle, uri, NULL, NULL, 0, play_when_ready);
 }
 int kmplayer_av_player_play(kmplayer_av_player *handle) {
     KM_READ(int, 0, owner.playRequested = YES; if (owner.ready) [owner.player playImmediatelyAtRate:(float)owner.speed]; result = 1;);

@@ -1,6 +1,8 @@
-@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+@file:OptIn(ExperimentalWasmJsInterop::class)
 
 package dev.brahmkshatriya.kmplayer.internal
+
+import kotlin.js.ExperimentalWasmJsInterop
 
 import dev.brahmkshatriya.kmplayer.KMBackendKind
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzer
@@ -41,6 +43,7 @@ internal class WebKMPlayerBackend internal constructor(
     private val listeners = mutableListOf<Pair<String, (Event) -> Unit>>()
     private var hls: HlsJs? = null
     private var currentSource: KMMediaSource? = null
+    private var activeObjectUrl: String? = null
     private var videoEnabled: Boolean = initialVideoEnabled
     private var pendingSeekSeconds: Double? = null
     private var requestedVolume: Double = 100.0
@@ -86,8 +89,38 @@ internal class WebKMPlayerBackend internal constructor(
     }
 
     override suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> = actionResult {
+        releaseActiveObjectUrl()
         currentSource = source
-        loadIntoMedia(source, playWhenReady)
+        val headers = source.headers.toMap()
+        val isHttp = source.uri.startsWith("http://", ignoreCase = true) ||
+            source.uri.startsWith("https://", ignoreCase = true)
+        val resolvedUri = if (!source.isHls && headers.isNotEmpty() && isHttp) {
+            when (val fetched = fetchMediaObjectUrl(source.uri, headers)) {
+                is KMResult.Success -> {
+                    if (closed) {
+                        revokeMediaObjectUrl(fetched.value)
+                        return@actionResult fail("released", "KMPlayer has been released")
+                    }
+                    activeObjectUrl = fetched.value
+                    fetched.value
+                }
+                is KMResult.Failure -> {
+                    mutableState.update {
+                        it.copy(
+                            mediaStatus = KMMediaStatus.Error,
+                            isBuffering = false,
+                            playWhenReady = false,
+                            error = fetched.error,
+                        )
+                    }
+                    mutableEvents.tryEmit(KMPlayerEvent.PlaybackError(fetched.error))
+                    return@actionResult fetched
+                }
+            }
+        } else {
+            source.uri
+        }
+        loadIntoMedia(source, resolvedUri, playWhenReady)
     }
 
     override fun play(): KMResult<Unit> = action {
@@ -209,7 +242,7 @@ internal class WebKMPlayerBackend internal constructor(
         media.playbackRate = speed
         pendingSeekSeconds = oldPosition
         configureMediaElement()
-        if (source != null) loadIntoMedia(source, wasPlaying) else KMResult.Success(Unit)
+        if (source != null) loadIntoMedia(source, activeObjectUrl ?: source.uri, wasPlaying) else KMResult.Success(Unit)
     }
 
     override fun close() {
@@ -220,10 +253,17 @@ internal class WebKMPlayerBackend internal constructor(
         removeListeners(media)
         hls?.destroy()
         hls = null
+        releaseActiveObjectUrl()
         media.pause()
         media.removeAttribute("src")
         media.load()
         mutableState.update { it.copy(mediaStatus = KMMediaStatus.Released) }
+    }
+
+    private fun releaseActiveObjectUrl() {
+        val current = activeObjectUrl ?: return
+        activeObjectUrl = null
+        revokeMediaObjectUrl(current)
     }
 
     private fun configureMediaElement() {
@@ -262,7 +302,11 @@ internal class WebKMPlayerBackend internal constructor(
         }
     }
 
-    private fun loadIntoMedia(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> {
+    private fun loadIntoMedia(
+        source: KMMediaSource,
+        resolvedUri: String,
+        playWhenReady: Boolean,
+    ): KMResult<Unit> {
         hls?.destroy()
         hls = null
         media.pause()
@@ -277,14 +321,22 @@ internal class WebKMPlayerBackend internal constructor(
                 error = null,
             )
         }
-        if (source.isHls && !nativeHlsSupported()) {
-            val controller = createHlsJs()
-                ?: return fail("hls-unavailable", "This browser has neither native HLS nor MediaSource support for hls.js")
+        val headers = source.headers.toMap()
+        if (source.isHls && (headers.isNotEmpty() || !nativeHlsSupported())) {
+            val controller = createHlsJs(headers)
+                ?: return fail(
+                    if (headers.isNotEmpty()) "headers-unsupported" else "hls-unavailable",
+                    if (headers.isNotEmpty()) {
+                        "Custom HTTP headers for HLS require MediaSource/hls.js support in this browser"
+                    } else {
+                        "This browser has neither native HLS nor MediaSource support for hls.js"
+                    },
+                )
             hls = controller
             controller.attachMedia(media)
-            controller.loadSource(source.uri)
+            controller.loadSource(resolvedUri)
         } else {
-            media.src = source.uri
+            media.src = resolvedUri
             media.load()
         }
         if (playWhenReady) {

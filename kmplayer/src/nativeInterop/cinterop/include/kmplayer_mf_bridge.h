@@ -30,6 +30,14 @@ KMPLAYER_MF_API kmplayer_mf_player *kmplayer_mf_player_create(int audio_only, ch
 KMPLAYER_MF_API void kmplayer_mf_player_destroy(kmplayer_mf_player *player);
 
 KMPLAYER_MF_API int kmplayer_mf_player_load(kmplayer_mf_player *player, const char *uri_utf8, int play_when_ready);
+KMPLAYER_MF_API int kmplayer_mf_player_load_with_headers(
+    kmplayer_mf_player *player,
+    const char *uri_utf8,
+    const char *const *header_names,
+    const char *const *header_values,
+    int header_count,
+    int play_when_ready
+);
 KMPLAYER_MF_API int kmplayer_mf_player_play(kmplayer_mf_player *player);
 KMPLAYER_MF_API int kmplayer_mf_player_pause(kmplayer_mf_player *player);
 KMPLAYER_MF_API int kmplayer_mf_player_stop(kmplayer_mf_player *player);

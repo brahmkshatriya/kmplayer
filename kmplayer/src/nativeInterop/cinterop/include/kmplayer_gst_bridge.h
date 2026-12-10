@@ -27,6 +27,14 @@ kmplayer_gst_player *kmplayer_gst_player_create(int audio_only, char *error_mess
 void kmplayer_gst_player_destroy(kmplayer_gst_player *player);
 
 int kmplayer_gst_player_load(kmplayer_gst_player *player, const char *uri, int play_when_ready);
+int kmplayer_gst_player_load_with_headers(
+    kmplayer_gst_player *player,
+    const char *uri,
+    const char *const *header_names,
+    const char *const *header_values,
+    int header_count,
+    int play_when_ready
+);
 int kmplayer_gst_player_play(kmplayer_gst_player *player);
 int kmplayer_gst_player_pause(kmplayer_gst_player *player);
 int kmplayer_gst_player_stop(kmplayer_gst_player *player);

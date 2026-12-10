@@ -1,6 +1,7 @@
 package dev.brahmkshatriya.kmplayer.internal
 
 import io.ktor.client.HttpClient
+import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.isSuccess
@@ -20,9 +21,9 @@ import kotlin.time.Clock
 
 /** A best-effort, bounded, persistent cache. Cache failures never block streaming. */
 internal interface KMMediaCache {
-    suspend fun cachedUri(sourceUrl: String): String?
-    suspend fun store(sourceUrl: String)
-    suspend fun invalidate(sourceUrl: String)
+    suspend fun cachedUri(sourceUrl: String, headers: Map<String, String> = emptyMap()): String?
+    suspend fun store(sourceUrl: String, headers: Map<String, String> = emptyMap())
+    suspend fun invalidate(sourceUrl: String, headers: Map<String, String> = emptyMap())
     fun close()
 }
 
@@ -48,12 +49,21 @@ internal class DiskKMMediaCache(
     private val httpDelegate = lazy { HttpClient { expectSuccess = false } }
     private val http get() = httpDelegate.value
 
-    private fun entry(url: String): Path {
+    private fun entry(url: String, headers: Map<String, String>): Path {
         val extension = url.substringBefore('?').substringBefore('#')
             .substringAfterLast('.', "").lowercase()
             .takeIf { it in setOf("mp3", "m4a", "aac", "mp4", "ogg", "opus", "flac", "wav", "webm", "mkv", "mov", "avi", "m4v") }
             ?: "mp3"
-        return directory / "${url.encodeUtf8().sha256().hex()}.$extension"
+        val cacheKey = if (headers.isEmpty()) {
+            url
+        } else {
+            val normalizedHeaders = headers.entries
+                .map { (key, value) -> key.lowercase() to value }
+                .sortedWith(compareBy({ it.first }, { it.second }))
+                .joinToString("\u0000") { "${it.first}=${it.second}" }
+            "$url\n$normalizedHeaders"
+        }
+        return directory / "${cacheKey.encodeUtf8().sha256().hex()}.$extension"
     }
 
     private fun touch(path: Path) {
@@ -62,11 +72,11 @@ internal class DiskKMMediaCache(
         finally { sink.close() }
     }
 
-    override suspend fun cachedUri(sourceUrl: String): String? = withContext(Dispatchers.Default) {
+    override suspend fun cachedUri(sourceUrl: String, headers: Map<String, String>): String? = withContext(Dispatchers.Default) {
         if (!sourceUrl.startsWith("https://") && !sourceUrl.startsWith("http://")) return@withContext null
         runCatching {
             mutex.withLock {
-                val path = entry(sourceUrl)
+                val path = entry(sourceUrl, headers)
                 if ((files.metadataOrNull(path)?.size ?: 0L) <= 0L) return@withLock null
                 touch(path)
                 // Native playback backends accept file:// URIs for completed songs.
@@ -78,20 +88,20 @@ internal class DiskKMMediaCache(
         }.getOrNull()
     }
 
-    override suspend fun invalidate(sourceUrl: String) = withContext(Dispatchers.Default) {
+    override suspend fun invalidate(sourceUrl: String, headers: Map<String, String>) = withContext(Dispatchers.Default) {
         runCatching {
             mutex.withLock {
-                val path = entry(sourceUrl)
+                val path = entry(sourceUrl, headers)
                 files.delete(path, mustExist = false)
-                files.delete((path.toString() + ".used").toPath(), mustExist = false)
+                files.delete("$path.used".toPath(), mustExist = false)
             }
         }
         Unit
     }
 
-    override suspend fun store(sourceUrl: String) {
+    override suspend fun store(sourceUrl: String, headers: Map<String, String>) {
         if (!sourceUrl.startsWith("https://") && !sourceUrl.startsWith("http://")) return
-        val dest = entry(sourceUrl)
+        val dest = entry(sourceUrl, headers)
         val claim = mutex.withLock {
             if (dest.toString() in downloading || (files.metadataOrNull(dest)?.size ?: 0L) > 0L) false
             else { downloading += dest.toString(); true }
@@ -102,8 +112,12 @@ internal class DiskKMMediaCache(
                 files.createDirectories(directory)
                 val part = ("$dest.part").toPath()
                 try {
-                    http.prepareGet(sourceUrl).execute { response ->
+                    http.prepareGet(sourceUrl) {
+                        headers.forEach { (name, value) -> header(name, value) }
+                    }.execute { response ->
                         if (!response.status.isSuccess()) return@execute
+                        val cacheControl = response.headers["Cache-Control"].orEmpty().lowercase()
+                        if (cacheControl.contains("no-store")) return@execute
                         val length = response.headers["Content-Length"]?.toLongOrNull()
                         if (length != null && length > config.maxTrackBytes) return@execute
                         val type = response.headers["Content-Type"].orEmpty().lowercase()

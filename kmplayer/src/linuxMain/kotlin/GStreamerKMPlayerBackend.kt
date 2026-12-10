@@ -33,6 +33,7 @@ import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_duration_ms
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_buffered_end_ms
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_is_seekable
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_load
+import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_load_with_headers
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_pause
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_pipeline
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_play
@@ -46,16 +47,20 @@ import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_set_speed
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_set_video_enabled
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_set_volume
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_stop
+import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointer
+import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.FloatVar
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.LongVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
+import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.cstr
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
@@ -93,7 +98,7 @@ internal class GStreamerKMPlayerBackend(
     private var closed = false
     private var analyzer: KMGstreamerSpectrumAnalyzer? = null
     private val spectrumGeneration = MutableStateFlow(0)
-    private data class PendingSpectrum(
+    private class PendingSpectrum(
         val runningTimeUs: Long, val sampleRate: Int, val bands: FloatArray, val peak: Float?,
     )
     // Only the bus worker accesses queued frames. Controls invalidate them by generation.
@@ -125,7 +130,7 @@ internal class GStreamerKMPlayerBackend(
     )
 
     internal val pipelineHandle: ULong
-        get() = kmplayer_gst_player_pipeline(handle).toULong()
+        get() = kmplayer_gst_player_pipeline(handle)
 
     internal fun renderBgra(
         pixels: COpaquePointer,
@@ -164,7 +169,26 @@ internal class GStreamerKMPlayerBackend(
     override suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> = memScoped {
         if (closed) return@memScoped failure("released", "KMPlayer has been released")
         clearSpectrum()
-        val ok = kmplayer_gst_player_load(handle, source.uri.cstr.getPointer(this), if (playWhenReady) 1 else 0)
+        val readyFlag = if (playWhenReady) 1 else 0
+        val ok = if (source.headers.isEmpty()) {
+            kmplayer_gst_player_load(handle, source.uri.cstr.getPointer(this), readyFlag)
+        } else {
+            val entries = source.headers.entries.toList()
+            val names = allocArray<CPointerVar<ByteVar>>(entries.size)
+            val values = allocArray<CPointerVar<ByteVar>>(entries.size)
+            entries.forEachIndexed { index, (name, value) ->
+                names[index] = name.cstr.getPointer(this)
+                values[index] = value.cstr.getPointer(this)
+            }
+            kmplayer_gst_player_load_with_headers(
+                handle,
+                source.uri.cstr.getPointer(this),
+                names,
+                values,
+                entries.size,
+                readyFlag,
+            )
+        }
         if (ok == 0) return@memScoped failure("gstreamer-load", "GStreamer rejected the media source")
         val previous = mutableState.value
         mutableState.value = KMPlayerState(
@@ -266,7 +290,7 @@ internal class GStreamerKMPlayerBackend(
         mutableState.update {
             it.copy(
                 position = position.coerceAtLeast(0L).milliseconds,
-                bufferedPosition = buffered.takeIf { it >= 0L }?.milliseconds,
+                bufferedPosition = buffered.takeIf { value -> value >= 0L }?.milliseconds,
                 duration = duration.takeIf { value -> value >= 0L }?.milliseconds,
                 seekable = seekable,
                 isLive = duration < 0L && it.mediaStatus == KMMediaStatus.Ready,
@@ -341,7 +365,22 @@ internal class GStreamerKMPlayerBackend(
                     }
                 }
                 KMPLAYER_GST_EVENT_READY.toInt() -> {
-                    mutableState.update { it.copy(mediaStatus = KMMediaStatus.Ready, isBuffering = false, error = null) }
+                    val position = kmplayer_gst_player_position_ms(handle)
+                    val duration = kmplayer_gst_player_duration_ms(handle)
+                    val buffered = kmplayer_gst_player_buffered_end_ms(handle)
+                    val seekable = kmplayer_gst_player_is_seekable(handle) != 0
+                    mutableState.update {
+                        it.copy(
+                            mediaStatus = KMMediaStatus.Ready,
+                            isBuffering = false,
+                            error = null,
+                            position = position.coerceAtLeast(0L).milliseconds,
+                            bufferedPosition = buffered.takeIf { value -> value >= 0L }?.milliseconds,
+                            duration = duration.takeIf { value -> value >= 0L }?.milliseconds,
+                            seekable = seekable,
+                            isLive = duration < 0L,
+                        )
+                    }
                     mutableEvents.tryEmit(KMPlayerEvent.MediaLoaded)
                 }
                 KMPLAYER_GST_EVENT_ENDED.toInt() -> {
@@ -351,8 +390,17 @@ internal class GStreamerKMPlayerBackend(
                 KMPLAYER_GST_EVENT_ERROR.toInt() -> {
                     val text = message.usePinned { it.addressOf(0).toKString() }
                     val error = KMPlayerError("gstreamer", text.ifBlank { "GStreamer playback failed" })
-                    mutableState.update { it.copy(mediaStatus = KMMediaStatus.Error, isBuffering = false, error = error) }
-                    mutableEvents.tryEmit(KMPlayerEvent.PlaybackError(error))
+                    if (mutableState.value.mediaStatus != KMMediaStatus.Error) {
+                        mutableState.update {
+                            it.copy(
+                                mediaStatus = KMMediaStatus.Error,
+                                isBuffering = false,
+                                playWhenReady = false,
+                                error = error,
+                            )
+                        }
+                        mutableEvents.tryEmit(KMPlayerEvent.PlaybackError(error))
+                    }
                 }
                 KMPLAYER_GST_EVENT_BUFFERING.toInt() -> {
                     mutableState.update { it.copy(isBuffering = event.second < 100) }

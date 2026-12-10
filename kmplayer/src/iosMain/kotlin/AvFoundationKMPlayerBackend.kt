@@ -60,7 +60,6 @@ import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSOperationQueue
 import platform.Foundation.NSURL
 import platform.Foundation.NSValue
-import platform.Foundation.removeObserver
 import kotlin.concurrent.Volatile
 import kotlin.math.roundToLong
 import kotlin.time.Duration
@@ -125,7 +124,7 @@ internal class AvFoundationKMPlayerBackend internal constructor(
             val samples = FloatArray(8192)
             while (isActive && !closed && analyzer === created) {
                 captureAudio(created, samples)
-                delay(25)
+                delay(25.milliseconds)
             }
         }
         return KMResult.Success(created)
@@ -133,14 +132,20 @@ internal class AvFoundationKMPlayerBackend internal constructor(
 
     override suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> {
         if (closed) return failure("released", "KMPlayer has been released")
-        val url = NSURL(string = source.uri)
+        val url = NSURL.URLWithString(source.uri)
             ?: return failure("invalid-uri", "AVFoundation could not parse the media URI")
 
         analyzer?.reset()
         attachJob?.cancel()
         cleanupObservers()
         detachAudioTap(currentItem)
-        val asset = AVURLAsset.URLAssetWithURL(url, null)
+        val options: Map<Any?, *>? =
+            if (source.headers.isEmpty()) {
+                null
+            } else {
+                mapOf<Any?, Any?>("AVURLAssetHTTPHeaderFieldsKey" to source.headers.toMap())
+            }
+        val asset = AVURLAsset.URLAssetWithURL(url, options)
         val item = AVPlayerItem(asset)
         currentItem = item
         player.replaceCurrentItemWithPlayerItem(item)
@@ -283,7 +288,7 @@ internal class AvFoundationKMPlayerBackend internal constructor(
                 if (item.status == AVPlayerItemStatusFailed) break
                 attachAudioTapIfNeeded()
                 if (audioTapAttached) break
-                delay(20)
+                delay(20.milliseconds)
             }
         }
     }
@@ -419,7 +424,7 @@ internal class AvFoundationKMPlayerBackend internal constructor(
         mutableState.update {
             it.copy(
                 position = ((position ?: 0.0) * 1000.0).roundToLong().milliseconds,
-                bufferedPosition = bufferedEnd?.let { (it * 1000.0).roundToLong().milliseconds },
+                bufferedPosition = bufferedEnd?.let { value -> (value * 1000.0).roundToLong().milliseconds },
                 duration = duration?.let { value -> (value * 1000.0).roundToLong().milliseconds },
                 videoWidth = width,
                 videoHeight = height,

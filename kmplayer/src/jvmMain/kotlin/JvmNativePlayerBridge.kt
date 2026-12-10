@@ -23,6 +23,14 @@ internal interface JvmNativePlayerBridge : Library {
     fun player_create(audioOnly: Int, error: ByteArray, size: JvmSizeT): Pointer?
     fun player_destroy(player: Pointer)
     fun player_load(player: Pointer, uri: String, playWhenReady: Int): Int
+    fun player_load_with_headers(
+        player: Pointer,
+        uri: String,
+        headerNames: Array<String>?,
+        headerValues: Array<String>?,
+        headerCount: Int,
+        playWhenReady: Int,
+    ): Int
     fun player_play(player: Pointer): Int
     fun player_pause(player: Pointer): Int
     fun player_stop(player: Pointer): Int

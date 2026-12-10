@@ -3,7 +3,6 @@ package dev.brahmkshatriya.kmplayer.internal
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzer
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzerConfig
 import dev.brahmkshatriya.kmplayer.KMAudioFrame
-import dev.brahmkshatriya.kmplayer.KMPlayerError
 import dev.brahmkshatriya.kmplayer.KMResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +15,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.w3c.dom.HTMLMediaElement
 import kotlin.math.log10
+import kotlin.time.Duration.Companion.milliseconds
 
 // Web Audio uses 1/N normalization and a Blackman window with mean gain 0.42.
 // A bin-centered sine therefore reads at 0.42 / 2 of its time-domain peak.
@@ -65,7 +65,7 @@ internal class WebAudioAnalyzer(
         scope.launch {
             while (isActive && !closed) {
                 mutableFrames.value = reader.snapshot(config.includeWaveform)
-                delay((1000L / config.updateRateHz).coerceAtLeast(1L))
+                delay((1000L / config.updateRateHz).coerceAtLeast(1L).milliseconds)
             }
         }
     }

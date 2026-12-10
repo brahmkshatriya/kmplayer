@@ -11,11 +11,14 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.VideoSize
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.TeeAudioProcessor
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import java.nio.ByteBuffer
@@ -46,6 +49,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
 internal class AndroidKMPlayerBackend internal constructor(
+    private val appContext: Context,
     internal val player: ExoPlayer,
     private val videoAllowed: Boolean,
     initialVideoEnabled: Boolean,
@@ -170,26 +174,46 @@ internal class AndroidKMPlayerBackend internal constructor(
         handler.post(progressTicker)
     }
 
-    override suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> = action {
-        analyzer?.reset()
-        val itemBuilder = MediaItem.Builder().setUri(source.uri)
-        val mime = source.mimeType ?: if (source.isHls) MimeTypes.APPLICATION_M3U8 else null
-        mime?.let(itemBuilder::setMimeType)
-        player.setMediaItem(itemBuilder.build())
-        player.playWhenReady = playWhenReady
-        mutableState.update {
-            it.copy(
-                mediaStatus = KMMediaStatus.Opening,
-                playWhenReady = playWhenReady,
-                position = Duration.ZERO,
-                duration = null,
-                seekable = false,
-                bufferedPosition = null,
-                uri = source.uri,
-                error = null,
-            )
+    override suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> {
+        val headers = source.headers.toMap()
+        return action {
+            analyzer?.reset()
+            val itemBuilder = MediaItem.Builder().setUri(source.uri)
+            val mime = source.mimeType ?: if (source.isHls) MimeTypes.APPLICATION_M3U8 else null
+            mime?.let(itemBuilder::setMimeType)
+            val mediaItem = itemBuilder.build()
+            if (headers.isEmpty()) {
+                player.setMediaItem(mediaItem)
+            } else {
+                val userAgent = headers.entries
+                    .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+                    ?.value
+                val requestHeaders = headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+                val httpFactory = DefaultHttpDataSource.Factory()
+                    .setAllowCrossProtocolRedirects(true)
+                    .apply {
+                        if (userAgent != null) setUserAgent(userAgent)
+                        if (requestHeaders.isNotEmpty()) setDefaultRequestProperties(requestHeaders)
+                    }
+                val dataSourceFactory = DefaultDataSource.Factory(appContext, httpFactory)
+                val mediaSource = DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(mediaItem)
+                player.setMediaSource(mediaSource)
+            }
+            player.playWhenReady = playWhenReady
+            mutableState.update {
+                it.copy(
+                    mediaStatus = KMMediaStatus.Opening,
+                    playWhenReady = playWhenReady,
+                    position = Duration.ZERO,
+                    duration = null,
+                    seekable = false,
+                    bufferedPosition = null,
+                    uri = source.uri,
+                    error = null,
+                )
+            }
+            player.prepare()
         }
-        player.prepare()
     }
 
     override fun play(): KMResult<Unit> = action {
@@ -451,7 +475,7 @@ internal class KMAnalysisRenderersFactory(
         enableAudioTrackPlaybackParams: Boolean,
     ): AudioSink = DefaultAudioSink.Builder(context)
         .setEnableFloatOutput(enableFloatOutput)
-        .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+        .setEnableAudioOutputPlaybackParameters(enableAudioTrackPlaybackParams)
         .setAudioProcessors(arrayOf<AudioProcessor>(TeeAudioProcessor(tap), gainProcessor))
         .build()
 }
@@ -490,6 +514,7 @@ internal actual fun createPlatformKMPlayerBackend(config: KMPlayerConfig): KMRes
         }
         KMResult.Success(
             AndroidKMPlayerBackend(
+                appContext = context.applicationContext,
                 player = player,
                 videoAllowed = config.audioOnly != true,
                 initialVideoEnabled = config.audioOnly == false,
