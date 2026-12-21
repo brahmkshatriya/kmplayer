@@ -1,6 +1,8 @@
 package dev.brahmkshatriya.kmplayer
 
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.pow
 
 /** Settings for optional, real-time analysis of the audio produced by a KMPlayer. */
@@ -36,9 +38,9 @@ public class KMAudioFrame(
         val resolution = frequencyResolutionHz
         if (frequenciesHz.endInclusive < frequenciesHz.start ||
             frequenciesHz.start >= sampleRateHz / 2f || frequenciesHz.endInclusive < 0f) return 0f
-        val start = kotlin.math.ceil((frequenciesHz.start / resolution).toDouble()).toInt()
+        val start = ceil((frequenciesHz.start / resolution).toDouble()).toInt()
             .coerceIn(0, magnitudesDb.lastIndex)
-        val end = kotlin.math.floor((frequenciesHz.endInclusive / resolution).toDouble()).toInt()
+        val end = floor((frequenciesHz.endInclusive / resolution).toDouble()).toInt()
             .coerceIn(0, magnitudesDb.lastIndex)
         if (start > end) return 0f
         var sum = 0.0
@@ -56,4 +58,4 @@ public interface KMAudioAnalyzer : AutoCloseable {
 
 internal fun KMAudioAnalyzerConfig.isValid(): Boolean =
     fftSize in 256..8192 && (fftSize and (fftSize - 1)) == 0 &&
-        updateRateHz in 1..60 && smoothing.isFinite() && smoothing >= 0f && smoothing < 1f
+        updateRateHz in 1..60 && smoothing.isFinite() && smoothing in 0f..<1f

@@ -26,6 +26,15 @@ int kmplayer_gst_has_hls(void);
 kmplayer_gst_player *kmplayer_gst_player_create(int audio_only, char *error_message, size_t error_message_size);
 void kmplayer_gst_player_destroy(kmplayer_gst_player *player);
 
+typedef struct kmplayer_gst_raw_callbacks {
+    int64_t content_length;
+    int seekable;
+    int (*read)(void *user_data, uint8_t *buffer, int max_bytes);
+    int (*seek)(void *user_data, int64_t offset);
+    void (*destroy)(void *user_data);
+    void *user_data;
+} kmplayer_gst_raw_callbacks;
+
 int kmplayer_gst_player_load(kmplayer_gst_player *player, const char *uri, int play_when_ready);
 int kmplayer_gst_player_load_with_headers(
     kmplayer_gst_player *player,
@@ -33,6 +42,25 @@ int kmplayer_gst_player_load_with_headers(
     const char *const *header_names,
     const char *const *header_values,
     int header_count,
+    int play_when_ready
+);
+int kmplayer_gst_player_load_raw(
+    kmplayer_gst_player *player,
+    const kmplayer_gst_raw_callbacks *raw,
+    int play_when_ready
+);
+int kmplayer_gst_player_load_merged(
+    kmplayer_gst_player *player,
+    const char *audio_uri,
+    const char *const *audio_header_names,
+    const char *const *audio_header_values,
+    int audio_header_count,
+    const kmplayer_gst_raw_callbacks *audio_raw,
+    const char *video_uri,
+    const char *const *video_header_names,
+    const char *const *video_header_values,
+    int video_header_count,
+    const kmplayer_gst_raw_callbacks *video_raw,
     int play_when_ready
 );
 int kmplayer_gst_player_play(kmplayer_gst_player *player);

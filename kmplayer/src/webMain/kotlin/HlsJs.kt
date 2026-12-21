@@ -18,15 +18,22 @@ internal expect suspend fun fetchMediaObjectUrl(
 
 internal expect fun revokeMediaObjectUrl(url: String)
 
+internal interface BlobUrlBuilder {
+    fun append(chunk: ByteArray)
+    fun finish(mimeType: String?): String
+}
+
+internal expect fun createBlobUrlBuilder(): BlobUrlBuilder
+
 internal fun encodeHeadersJson(headers: Map<String, String>): String =
     buildString {
         append('[')
         var first = true
-        headers.forEach { (name, value) ->
+        headers.forEach { (key, value) ->
             if (!first) append(',')
             first = false
             append('[')
-            appendJsonString(name)
+            appendJsonString(key)
             append(',')
             appendJsonString(value)
             append(']')

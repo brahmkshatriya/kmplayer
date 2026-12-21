@@ -6,8 +6,10 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import org.freedesktop.gstreamer.*
 import org.freedesktop.gstreamer.elements.AppSink
+import org.freedesktop.gstreamer.elements.AppSrc
 import org.freedesktop.gstreamer.elements.PlayBin
 import org.freedesktop.gstreamer.elements.PlayFlags
+import org.freedesktop.gstreamer.elements.URIDecodeBin
 import org.freedesktop.gstreamer.event.SeekFlags
 import org.freedesktop.gstreamer.event.SeekType
 import org.freedesktop.gstreamer.message.*
@@ -51,36 +53,49 @@ internal class JvmGStreamerKMPlayerBackend(
     @Volatile private var generation = 0L
     @Volatile private var videoEnabled = false
     @Volatile private var currentHeaders: Map<String, String> = emptyMap()
+    @Volatile private var currentRawStream: KMByteStream? = null
     private var analyzer: KMGstreamerSpectrumAnalyzer? = null
     private var seekPending = false
-    private val pendingEvents = Channel<Pair<Long, () -> Unit>>(Channel.UNLIMITED)
+    private data class PendingBusEvent(
+        val epoch: Long,
+        val event: () -> Unit,
+    )
+
+    private val pendingEvents = Channel<PendingBusEvent>(Channel.UNLIMITED)
     private val bus = pipeline.bus
     private val samples = AppSink.NEW_SAMPLE { receiveFrame(it, false) }
     private val preroll = AppSink.NEW_PREROLL { receiveFrame(it, true) }
-    private val sourceSetup = PlayBin.SOURCE_SETUP { _, source -> applyHttpHeaders(source) }
-    private val deepElementAdded = Bin.DEEP_ELEMENT_ADDED { _, _, element -> applyHttpHeaders(element) }
+    private val sourceSetup = PlayBin.SOURCE_SETUP { _, source ->
+        val raw = currentRawStream
+        if (raw != null && source is AppSrc) {
+            attachRawAppSrc(source, raw)
+        } else {
+            applyHttpHeaders(source, currentHeaders)
+        }
+    }
+    private val deepElementAdded = Bin.DEEP_ELEMENT_ADDED { _, _, element ->
+        if (currentRawStream == null) applyHttpHeaders(element, currentHeaders)
+    }
+
+    private var activeRawHolders = mutableListOf<RawAppSrcHolder>()
+    private var mergedSession: MergedGStreamerSession? = null
+    private var analyzerConfig: KMAudioAnalyzerConfig? = null
+
+    private val activePipeline: Pipeline get() = mergedSession?.pipeline ?: pipeline
+    private val activeSpectrum: Element? get() = mergedSession?.spectrum ?: spectrum
 
     init {
         sink.connect(samples)
         sink.connect(preroll)
         pipeline.connect(sourceSetup)
         pipeline.connect(deepElementAdded)
-        // Capture the generation on the posting thread, before another source can be loaded.
-        // Never change pipeline state here: this can be a GStreamer streaming thread.
-        bus.setSyncHandler { message ->
-            try {
-                if (acceptingEvents && !closed) {
-                    val epoch = generation
-                    decodeMessage(message)?.let { pendingEvents.trySend(epoch to it) }
-                }
-            } finally {
-                message.dispose()
-            }
-            BusSyncReply.DROP
-        }
+        attachBusHandler(bus, pipeline)
         scope.launch {
-            for ((epoch, event) in pendingEvents) synchronized(lock) {
-                if (!closed && acceptingEvents && epoch == generation) event()
+            for (pending in pendingEvents) {
+                val (epoch, event) = pending
+                synchronized(lock) {
+                    if (!closed && acceptingEvents && epoch == generation) event()
+                }
             }
         }
         scope.launch {
@@ -93,7 +108,23 @@ internal class JvmGStreamerKMPlayerBackend(
         }
     }
 
-    private fun decodeMessage(message: Message): (() -> Unit)? = when (message.type) {
+    private fun attachBusHandler(targetBus: Bus, ownerPipeline: Pipeline) {
+        // Capture the generation on the posting thread, before another source can be loaded.
+        // Never change pipeline state here: this can be a GStreamer streaming thread.
+        targetBus.setSyncHandler { message ->
+            try {
+                if (acceptingEvents && !closed) {
+                    val epoch = generation
+                    decodeMessage(message, ownerPipeline)?.let { pendingEvents.trySend(PendingBusEvent(epoch, it)) }
+                }
+            } finally {
+                message.dispose()
+            }
+            BusSyncReply.DROP
+        }
+    }
+
+    private fun decodeMessage(message: Message, ownerPipeline: Pipeline): (() -> Unit)? = when (message.type) {
         MessageType.ERROR -> {
             // Free the raw pointer: the bindings' GErrorStruct overload triggers
             // JNA's automatic structure read after g_error_free has freed it.
@@ -103,27 +134,34 @@ internal class JvmGStreamerKMPlayerBackend(
                 try { GErrorStruct(pointer).getMessage() } finally { GLIB_API.g_error_free(pointer) }
             } ?: "GStreamer playback failed"
             val error = KMPlayerError("gstreamer", text)
-            ({ if (mutableState.value.mediaStatus != KMMediaStatus.Error) {
-                mutableState.update { it.copy(mediaStatus = KMMediaStatus.Error, isBuffering = false, playWhenReady = false, error = error) }
-                mutableEvents.tryEmit(KMPlayerEvent.PlaybackError(error))
-            } })
+            ({
+                if (mutableState.value.mediaStatus != KMMediaStatus.Error) {
+                    mutableState.update {
+                        it.copy(mediaStatus = KMMediaStatus.Error, isBuffering = false, playWhenReady = false, error = error)
+                    }
+                    mutableEvents.tryEmit(KMPlayerEvent.PlaybackError(error))
+                }
+            })
         }
         MessageType.EOS -> {
-            { refreshProgress()
+            {
+                refreshProgress()
                 mutableState.update { it.copy(mediaStatus = KMMediaStatus.Ended, playWhenReady = false, isBuffering = false) }
-                mutableEvents.tryEmit(KMPlayerEvent.MediaEnded) }
+                mutableEvents.tryEmit(KMPlayerEvent.MediaEnded)
+            }
         }
         MessageType.ASYNC_DONE -> ({ seekPending = false; ready() })
         MessageType.STATE_CHANGED -> {
             val changed = message as StateChangedMessage
-            if (changed.source == pipeline && changed.newState in setOf(State.PAUSED, State.PLAYING)) ({ ready() }) else null
+            if (changed.source == ownerPipeline && changed.newState in setOf(State.PAUSED, State.PLAYING)) ({ ready() }) else null
         }
         MessageType.BUFFERING -> {
             val percent = (message as BufferingMessage).percent
-            { val buffering = percent < 100
+            {
+                val buffering = percent < 100
                 mutableState.update { it.copy(isBuffering = buffering) }
                 if (mutableState.value.playWhenReady && !mutableState.value.isLive) {
-                    pipeline.state = if (buffering) State.PAUSED else State.PLAYING
+                    activePipeline.state = if (buffering) State.PAUSED else State.PLAYING
                 }
             }
         }
@@ -137,7 +175,7 @@ internal class JvmGStreamerKMPlayerBackend(
             val structure = message.structure
             if (structure?.name != "spectrum") null else {
                 val magnitudes = structure.getValues(Float::class.javaObjectType, "magnitude").toFloatArray()
-                val rate = spectrum?.getStaticPad("sink")?.use { pad ->
+                val rate = activeSpectrum?.getStaticPad("sink")?.use { pad ->
                     pad.currentCaps?.use { it.getStructure(0).getInteger("rate") }
                 } ?: 0
                 { analyzer?.publish(rate, magnitudes) }
@@ -155,28 +193,285 @@ internal class JvmGStreamerKMPlayerBackend(
     }
 
     override suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> = action("gstreamer-load") {
-        val uri = runCatching { URI(source.uri).let { if (it.scheme == null) File(source.uri).toURI() else it } }
-            .getOrElse { return@action failure("invalid-uri", "Invalid media URI: ${it.message}") }
+        val previous = mutableState.value
+
+        if (source.isMerged) {
+            val audioSrc = requireNotNull(source.mergedAudio)
+            val videoSrc = requireNotNull(source.mergedVideo)
+            val session = buildMergedSession(audioSrc, videoSrc, previous)
+                ?: return@action failure("gstreamer-merged", "Unable to build GStreamer merged audio+video pipeline")
+
+            acceptingEvents = false
+            generation++
+            teardownMergedSession()
+            pipeline.stop()
+            closeRawHolders()
+            lastReadyStatus = KMMediaStatus.Idle
+            seekPending = false
+            mutableFrames.value = null
+            analyzer?.clear()
+
+            mergedSession = session
+            currentRawStream = null
+            currentHeaders = emptyMap()
+            acceptingEvents = true
+            val stateResult = checkState(session.pipeline.setState(if (playWhenReady) State.PLAYING else State.PAUSED))
+            if (stateResult is KMResult.Success) {
+                mutableState.value = KMPlayerState(
+                    mediaStatus = KMMediaStatus.Opening,
+                    uri = source.uri,
+                    playWhenReady = playWhenReady,
+                    isBuffering = true,
+                    volume = previous.volume,
+                    muted = previous.muted,
+                    speed = previous.speed,
+                )
+            } else if (stateResult is KMResult.Failure) {
+                acceptingEvents = false
+                generation++
+                teardownMergedSession()
+                mutableState.value = KMPlayerState(
+                    mediaStatus = KMMediaStatus.Error,
+                    uri = source.uri,
+                    playWhenReady = false,
+                    isBuffering = false,
+                    volume = previous.volume,
+                    muted = previous.muted,
+                    speed = previous.speed,
+                    error = stateResult.error,
+                )
+                mutableEvents.tryEmit(KMPlayerEvent.PlaybackError(stateResult.error))
+            }
+            return@action stateResult
+        }
+
+        val uri = if (source.isRaw) {
+            null
+        } else {
+            runCatching { URI(source.uri).let { if (it.scheme == null) File(source.uri).toURI() else it } }
+                .getOrElse { return@action failure("invalid-uri", "Invalid media URI: ${it.message}") }
+        }
+
         acceptingEvents = false
         generation++
+        teardownMergedSession()
         pipeline.stop()
+        closeRawHolders()
         lastReadyStatus = KMMediaStatus.Idle
         seekPending = false
         mutableFrames.value = null
         analyzer?.clear()
-        val previous = mutableState.value
-        mutableState.value = KMPlayerState(
-            mediaStatus = KMMediaStatus.Opening, uri = source.uri, playWhenReady = playWhenReady,
-            isBuffering = true, volume = previous.volume, muted = previous.muted, speed = previous.speed,
-        )
+
+        currentRawStream = source.rawStream
         currentHeaders = source.headers.toMap()
-        pipeline.setURI(uri)
+        if (source.isRaw) {
+            pipeline.set("uri", "appsrc://")
+        } else {
+            pipeline.setURI(requireNotNull(uri))
+        }
         acceptingEvents = true
-        checkState(pipeline.setState(if (playWhenReady) State.PLAYING else State.PAUSED))
+        val stateResult = checkState(pipeline.setState(if (playWhenReady) State.PLAYING else State.PAUSED))
+        if (stateResult is KMResult.Success) {
+            mutableState.value = KMPlayerState(
+                mediaStatus = KMMediaStatus.Opening,
+                uri = source.uri,
+                playWhenReady = playWhenReady,
+                isBuffering = true,
+                volume = previous.volume,
+                muted = previous.muted,
+                speed = previous.speed,
+            )
+        } else if (stateResult is KMResult.Failure) {
+            acceptingEvents = false
+            generation++
+            pipeline.stop()
+            closeRawHolders()
+            mutableState.value = KMPlayerState(
+                mediaStatus = KMMediaStatus.Error,
+                uri = source.uri,
+                playWhenReady = false,
+                isBuffering = false,
+                volume = previous.volume,
+                muted = previous.muted,
+                speed = previous.speed,
+                error = stateResult.error,
+            )
+            mutableEvents.tryEmit(KMPlayerEvent.PlaybackError(stateResult.error))
+        }
+        stateResult
     }
 
-    private fun applyHttpHeaders(element: Element) {
-        val headers = currentHeaders
+    private fun buildMergedSession(
+        audioSrc: KMMediaSource,
+        videoSrc: KMMediaSource,
+        previousState: KMPlayerState,
+    ): MergedGStreamerSession? {
+        val audioUri = if (audioSrc.isRaw) "appsrc://" else resolveGStreamerUriString(audioSrc.uri) ?: return null
+        val videoUri = if (videoSrc.isRaw) "appsrc://" else resolveGStreamerUriString(videoSrc.uri) ?: return null
+
+        val merged = Pipeline("kmplayer-merged")
+        val mergedBus = merged.bus
+        val retainedListeners = mutableListOf<Any>()
+        val holders = mutableListOf<RawAppSrcHolder>()
+
+        val audioDecode = URIDecodeBin("kmplayer-merged-audio-decode")
+        val audioQueue = ElementFactory.make("queue", "kmplayer-merged-audio-queue") ?: return null
+        val audioConvert = ElementFactory.make("audioconvert", "kmplayer-merged-audioconvert") ?: return null
+        val audioResample = ElementFactory.make("audioresample", "kmplayer-merged-audioresample") ?: return null
+        val mergedVolume = ElementFactory.make("volume", "kmplayer-merged-volume") ?: return null
+        val audioSink = ElementFactory.make("autoaudiosink", "kmplayer-merged-audiosink") ?: return null
+        val mergedSpectrum = if (ElementFactory.find("spectrum")?.use { true } == true) {
+            ElementFactory.make("spectrum", "kmplayer-merged-spectrum")?.apply {
+                set("threshold", -120)
+                val activeConfig = analyzerConfig
+                if (analyzer != null && activeConfig != null) {
+                    set("bands", activeConfig.fftSize / 2)
+                    set("interval", 1_000_000_000L / activeConfig.updateRateHz)
+                    set("post-messages", true)
+                } else {
+                    set("post-messages", false)
+                }
+            }
+        } else {
+            null
+        }
+
+        mergedVolume.set("volume", previousState.volume / 100.0)
+        mergedVolume.set("mute", previousState.muted)
+
+        val audioChain = listOfNotNull(audioQueue, audioConvert, audioResample, mergedSpectrum, mergedVolume, audioSink)
+        merged.add(audioDecode)
+        audioChain.forEach(merged::add)
+        for (i in 0 until audioChain.lastIndex) {
+            if (!audioChain[i].link(audioChain[i + 1])) {
+                merged.dispose()
+                return null
+            }
+        }
+
+        val audioPadListener = createPadLinkListener("audio/", audioQueue)
+        val audioSourceSetup = URIDecodeBin.SOURCE_SETUP { _, src ->
+            if (audioSrc.rawStream != null && src is AppSrc) {
+                holders += attachRawAppSrc(src, audioSrc.rawStream)
+            } else {
+                applyHttpHeaders(src, audioSrc.headers)
+            }
+        }
+        val audioDeep = Bin.DEEP_ELEMENT_ADDED { _, _, element ->
+            if (audioSrc.rawStream == null) applyHttpHeaders(element, audioSrc.headers)
+        }
+        retainedListeners.addAll(listOf(audioPadListener, audioSourceSetup, audioDeep))
+        audioDecode.connect(audioPadListener)
+        audioDecode.connect(audioSourceSetup)
+        audioDecode.connect(audioDeep)
+        audioDecode.set("uri", audioUri)
+
+        val mergedVideoSink = if (videoAllowed) {
+            attachMergedVideoBranch(merged, videoSrc, videoUri, retainedListeners, holders)
+        } else {
+            null
+        }
+
+        attachBusHandler(mergedBus, merged)
+        return MergedGStreamerSession(
+            pipeline = merged,
+            bus = mergedBus,
+            volumeElement = mergedVolume,
+            spectrum = mergedSpectrum,
+            videoSink = mergedVideoSink,
+            retainedListeners = retainedListeners,
+            rawHolders = holders,
+        )
+    }
+
+    private fun createPadLinkListener(prefix: String, targetQueue: Element): Element.PAD_ADDED =
+        Element.PAD_ADDED { _, pad ->
+            val caps = pad.currentCaps ?: pad.queryCaps(null)
+            val name = caps?.use { if (it.size() > 0) it.getStructure(0).name else null }
+            if (name == null || !name.startsWith(prefix)) return@PAD_ADDED
+            val targetPad = targetQueue.getStaticPad("sink")
+            if (targetPad != null && !targetPad.isLinked) {
+                pad.link(targetPad)
+            }
+        }
+
+    private fun attachMergedVideoBranch(
+        merged: Pipeline,
+        videoSrc: KMMediaSource,
+        videoUri: String,
+        retainedListeners: MutableList<Any>,
+        holders: MutableList<RawAppSrcHolder>,
+    ): AppSink? {
+        val videoDecode = URIDecodeBin("kmplayer-merged-video-decode")
+        val videoQueue = ElementFactory.make("queue", "kmplayer-merged-video-queue") ?: return null
+        val videoConvert = ElementFactory.make("videoconvert", "kmplayer-merged-videoconvert") ?: return null
+        val vSink = AppSink("kmplayer-merged-video").apply {
+            Caps.fromString("video/x-raw,format=BGRA,pixel-aspect-ratio=1/1").use { caps = it }
+            set("emit-signals", true)
+            set("sync", true)
+            set("max-buffers", 2)
+            set("drop", true)
+            set("enable-last-sample", false)
+        }
+        merged.addMany(videoDecode, videoQueue, videoConvert, vSink)
+        if (!videoQueue.link(videoConvert) || !videoConvert.link(vSink)) return vSink
+        vSink.connect(samples)
+        vSink.connect(preroll)
+        val videoPadListener = createPadLinkListener("video/", videoQueue)
+        val videoSourceSetup = URIDecodeBin.SOURCE_SETUP { _, src ->
+            if (videoSrc.rawStream != null && src is AppSrc) {
+                holders += attachRawAppSrc(src, videoSrc.rawStream)
+            } else {
+                applyHttpHeaders(src, videoSrc.headers)
+            }
+        }
+        val videoDeep = Bin.DEEP_ELEMENT_ADDED { _, _, element ->
+            if (videoSrc.rawStream == null) applyHttpHeaders(element, videoSrc.headers)
+        }
+        retainedListeners.addAll(listOf(videoPadListener, videoSourceSetup, videoDeep))
+        videoDecode.connect(videoPadListener)
+        videoDecode.connect(videoSourceSetup)
+        videoDecode.connect(videoDeep)
+        videoDecode.set("uri", videoUri)
+        return vSink
+    }
+
+    private fun resolveGStreamerUriString(rawUri: String): String? =
+        runCatching { URI(rawUri).let { if (it.scheme == null) File(rawUri).toURI().toString() else it.toString() } }
+            .getOrNull()
+
+    private fun teardownMergedSession() {
+        val existing = mergedSession ?: return
+        mergedSession = null
+        existing.pipeline.stop()
+        existing.bus.clearSyncHandler()
+        existing.videoSink?.let {
+            runCatching { it.disconnect(samples) }
+            runCatching { it.disconnect(preroll) }
+        }
+        existing.rawHolders.forEach(RawAppSrcHolder::close)
+        existing.bus.dispose()
+        existing.pipeline.dispose()
+    }
+
+    private fun attachRawAppSrc(appSrc: AppSrc, stream: KMByteStream): RawAppSrcHolder {
+        val holder = RawAppSrcHolder(appSrc, stream)
+        synchronized(activeRawHolders) {
+            activeRawHolders += holder
+        }
+        return holder
+    }
+
+    private fun closeRawHolders() {
+        val list = synchronized(activeRawHolders) {
+            val copy = activeRawHolders.toList()
+            activeRawHolders.clear()
+            copy
+        }
+        list.forEach(RawAppSrcHolder::close)
+    }
+
+    private fun applyHttpHeaders(element: Element, headers: Map<String, String>) {
         val propertyNames = runCatching { element.listPropertyNames() }.getOrElse { return }
         val userAgent = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
         val cookie = headers.entries
@@ -203,8 +498,8 @@ internal class JvmGStreamerKMPlayerBackend(
                 GOBJECT_API.g_object_set(element, "extra-headers", null, null)
             } else {
                 Structure("headers").use { structure ->
-                    extra.forEach { (name, value) ->
-                        GSTSTRUCTURE_API.gst_structure_set(structure, name, GType.STRING, value, null)
+                    extra.forEach { (key, value) ->
+                        GSTSTRUCTURE_API.gst_structure_set(structure, key, GType.STRING, value, null)
                     }
                     GOBJECT_API.g_object_set(element, "extra-headers", structure, null)
                 }
@@ -225,13 +520,13 @@ internal class JvmGStreamerKMPlayerBackend(
             lastReadyStatus = KMMediaStatus.Idle
             mutableState.update { it.copy(mediaStatus = KMMediaStatus.Opening, error = null) }
         }
-        val result = checkState(pipeline.play())
+        val result = checkState(activePipeline.play())
         if (result is KMResult.Success) mutableState.update { it.copy(playWhenReady = true) }
         result
     }
 
     override fun pause(): KMResult<Unit> = action("gstreamer-pause") {
-        val result = checkState(pipeline.pause())
+        val result = checkState(activePipeline.pause())
         if (result is KMResult.Success) mutableState.update { it.copy(playWhenReady = false, isBuffering = false) }
         result
     }
@@ -239,10 +534,12 @@ internal class JvmGStreamerKMPlayerBackend(
     override fun stop(): KMResult<Unit> = action("gstreamer-stop") {
         acceptingEvents = false
         generation++
-        val result = checkState(pipeline.stop())
+        val result = checkState(activePipeline.stop())
         analyzer?.clear()
         mutableFrames.value = null
-        mutableState.update { it.copy(mediaStatus = KMMediaStatus.Idle, position = Duration.ZERO, playWhenReady = false, isBuffering = false) }
+        mutableState.update {
+            it.copy(mediaStatus = KMMediaStatus.Idle, position = Duration.ZERO, playWhenReady = false, isBuffering = false)
+        }
         result
     }
 
@@ -250,8 +547,11 @@ internal class JvmGStreamerKMPlayerBackend(
 
     private fun seek(position: Duration, speed: Double = mutableState.value.speed): KMResult<Unit> {
         val target = position.coerceAtLeast(Duration.ZERO)
-        if (!pipeline.seek(speed, Format.TIME, setOf(SeekFlags.FLUSH, SeekFlags.ACCURATE), SeekType.SET,
-                target.inWholeNanoseconds, SeekType.NONE, -1L)) return failure("gstreamer-seek", "GStreamer rejected the seek or playback rate")
+        if (!activePipeline.seek(
+                speed, Format.TIME, setOf(SeekFlags.FLUSH, SeekFlags.ACCURATE), SeekType.SET,
+                target.inWholeNanoseconds, SeekType.NONE, -1L,
+            )
+        ) return failure("gstreamer-seek", "GStreamer rejected the seek or playback rate")
         seekPending = true
         analyzer?.clear()
         mutableState.update { it.copy(position = target, speed = speed) }
@@ -259,15 +559,17 @@ internal class JvmGStreamerKMPlayerBackend(
     }
 
     override fun setVolume(volume: Double): KMResult<Unit> = action("gstreamer-volume") {
-        if (!volume.isFinite() || volume !in 0.0..KMPlayerMaxVolume)
-            return@action failure("invalid-volume", "volume must be between 0 and ${KMPlayerMaxVolume.toInt()}")
-        pipeline.volume = volume / 100.0
+        if (!volume.isFinite() || volume !in 0.0..KM_PLAYER_MAX_VOLUME)
+            return@action failure("invalid-volume", "volume must be between 0 and ${KM_PLAYER_MAX_VOLUME.toInt()}")
+        mergedSession?.volumeElement?.set("volume", volume / 100.0) ?: run {
+            pipeline.volume = volume / 100.0
+        }
         mutableState.update { it.copy(volume = volume) }
         KMResult.Success(Unit)
     }
 
     override fun setMuted(muted: Boolean): KMResult<Unit> = action("gstreamer-mute") {
-        pipeline.set("mute", muted)
+        (mergedSession?.volumeElement ?: pipeline).set("mute", muted)
         mutableState.update { it.copy(muted = muted) }
         KMResult.Success(Unit)
     }
@@ -277,19 +579,21 @@ internal class JvmGStreamerKMPlayerBackend(
         if (mutableState.value.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Opening)) {
             mutableState.update { it.copy(speed = speed) }
             KMResult.Success(Unit)
-        } else seek(pipeline.queryPosition(TimeUnit.MILLISECONDS).coerceAtLeast(0).milliseconds, speed)
+        } else seek(activePipeline.queryPosition(TimeUnit.MILLISECONDS).coerceAtLeast(0).milliseconds, speed)
     }
 
     override fun setVideoEnabled(enabled: Boolean): KMResult<Unit> = action("gstreamer-video-mode") {
         if (enabled && !videoAllowed) return@action failure("video-disabled", "Video is disabled for this player")
-        val flags = pipeline.flags.toMutableSet()
-        // A video-only source still needs a sink when its surface is detached.
-        // Removing its only selected stream causes a not-linked pipeline error.
-        val videoOnly = acceptingEvents && (pipeline.get("n-audio") as? Number)?.toInt() == 0 &&
-            ((pipeline.get("n-video") as? Number)?.toInt() ?: 0) > 0
-        if (enabled || videoOnly) flags.add(PlayFlags.VIDEO) else flags.remove(PlayFlags.VIDEO)
-        flags.remove(PlayFlags.TEXT)
-        pipeline.flags = flags
+        if (mergedSession == null) {
+            val flags = pipeline.flags.toMutableSet()
+            // A video-only source still needs a sink when its surface is detached.
+            // Removing its only selected stream causes a not-linked pipeline error.
+            val videoOnly = acceptingEvents && (pipeline.get("n-audio") as? Number)?.toInt() == 0 &&
+                ((pipeline.get("n-video") as? Number)?.toInt() ?: 0) > 0
+            if (enabled || videoOnly) flags.add(PlayFlags.VIDEO) else flags.remove(PlayFlags.VIDEO)
+            flags.remove(PlayFlags.TEXT)
+            pipeline.flags = flags
+        }
         videoEnabled = enabled
         if (!enabled) mutableFrames.value = null
         KMResult.Success(Unit)
@@ -297,18 +601,23 @@ internal class JvmGStreamerKMPlayerBackend(
 
     override fun createAudioAnalyzer(config: KMAudioAnalyzerConfig): KMResult<KMAudioAnalyzer> = synchronized(lock) {
         if (closed) return failure("released", "KMPlayer has been released")
-        val filter = spectrum ?: return failure("audio-analysis-unavailable", "GStreamer's spectrum plugin is not installed")
+        val filter = activeSpectrum ?: return failure("audio-analysis-unavailable", "GStreamer's spectrum plugin is not installed")
         if (analyzer != null) return failure("audio-analyzer-active", "Close the existing analyzer first")
         if (config.includeWaveform) return failure("audio-analysis-unavailable", "GStreamer's spectrum filter does not expose waveform samples")
         filter.set("bands", config.fftSize / 2)
         filter.set("interval", 1_000_000_000L / config.updateRateHz)
         val created = KMGstreamerSpectrumAnalyzer(config) {
             synchronized(lock) {
-                if (!closed) filter.set("post-messages", false)
+                if (!closed) {
+                    spectrum?.set("post-messages", false)
+                    mergedSession?.spectrum?.set("post-messages", false)
+                }
                 analyzer = null
+                analyzerConfig = null
             }
         }
         analyzer = created
+        analyzerConfig = config
         filter.set("post-messages", true)
         KMResult.Success(created)
     }
@@ -338,16 +647,21 @@ internal class JvmGStreamerKMPlayerBackend(
     private fun refreshProgress() {
         val current = mutableState.value
         if (current.mediaStatus !in setOf(KMMediaStatus.Ready, KMMediaStatus.Opening)) return
-        val position = pipeline.queryPosition(TimeUnit.MILLISECONDS)
-        val duration = pipeline.queryDuration(TimeUnit.MILLISECONDS)
-        val seekable = SeekingQuery(Format.TIME).use { pipeline.query(it) && it.isSeekable }
+        val target = activePipeline
+        val position = target.queryPosition(TimeUnit.MILLISECONDS)
+        val duration = target.queryDuration(TimeUnit.MILLISECONDS)
+        val seekable = SeekingQuery(Format.TIME).use { target.query(it) && it.isSeekable }
         val frame = if (videoEnabled) mutableFrames.value else null
-        mutableState.update { it.copy(
-            position = if (seekPending) it.position else position.coerceAtLeast(0).milliseconds,
-            duration = duration.takeIf { value -> value > 0 }?.milliseconds,
-            seekable = seekable, videoWidth = frame?.width, videoHeight = frame?.height,
-            isLive = duration < 0 && current.mediaStatus == KMMediaStatus.Ready,
-        ) }
+        mutableState.update {
+            it.copy(
+                position = if (seekPending) it.position else position.coerceAtLeast(0).milliseconds,
+                duration = duration.takeIf { value -> value > 0 }?.milliseconds,
+                seekable = seekable,
+                videoWidth = frame?.width,
+                videoHeight = frame?.height,
+                isLive = duration < 0 && current.mediaStatus == KMMediaStatus.Ready,
+            )
+        }
         if (current.mediaStatus == KMMediaStatus.Ready && current.speed != 1.0 && current.mediaStatus != lastReadyStatus) {
             seek(position.coerceAtLeast(0).milliseconds)
         }
@@ -364,7 +678,9 @@ internal class JvmGStreamerKMPlayerBackend(
             scope.cancel()
             pendingEvents.close()
             analyzer?.close()
+            teardownMergedSession()
             pipeline.stop()
+            closeRawHolders()
             bus.clearSyncHandler()
             pipeline.disconnect(sourceSetup)
             pipeline.disconnect(deepElementAdded)
@@ -386,6 +702,95 @@ internal class JvmGStreamerKMPlayerBackend(
 
     private fun checkState(result: StateChangeReturn): KMResult<Unit> =
         if (result == StateChangeReturn.FAILURE) failure("gstreamer-state", "GStreamer rejected the state change") else KMResult.Success(Unit)
+
+    private class MergedGStreamerSession(
+        val pipeline: Pipeline,
+        val bus: Bus,
+        val volumeElement: Element,
+        val spectrum: Element?,
+        val videoSink: AppSink?,
+        @Suppress("unused") val retainedListeners: List<Any>,
+        val rawHolders: List<RawAppSrcHolder>,
+    )
+}
+
+private class RawAppSrcHolder(
+    private val appSrc: AppSrc,
+    stream: KMByteStream,
+) : AutoCloseable {
+    private val ioLock = Any()
+    @Volatile private var closed = false
+    private var reader: KMByteReader? = null
+    private var currentOffset: Long = 0L
+
+    private val needData = AppSrc.NEED_DATA { src, requestedSize ->
+        synchronized(ioLock) {
+            if (closed) return@NEED_DATA
+            try {
+                val active = reader ?: runBlocking { stream.open(offset = currentOffset, length = null) }.also { reader = it }
+                val readSize = if (requestedSize > 0) requestedSize.coerceIn(4096, 64 * 1024) else 32 * 1024
+                val chunk = runBlocking { active.read(readSize) }
+                if (chunk == null) {
+                    src.endOfStream()
+                } else if (chunk.isNotEmpty()) {
+                    val buf = Buffer(chunk.size)
+                    val mapped = buf.map(true)
+                    if (mapped != null) {
+                        mapped.put(chunk)
+                        buf.unmap()
+                    }
+                    buf.offset = currentOffset
+                    currentOffset += chunk.size.toLong()
+                    buf.offsetEnd = currentOffset
+                    src.pushBuffer(buf)
+                }
+            } catch (_: Throwable) {
+                runCatching { src.endOfStream() }
+            }
+        }
+    }
+
+    private val seekData = AppSrc.SEEK_DATA { _, offset ->
+        synchronized(ioLock) {
+            if (closed || !stream.seekable || offset < 0L) return@SEEK_DATA false
+            val total = stream.contentLength
+            if (total != null && offset > total) return@SEEK_DATA false
+            try {
+                val old = reader
+                reader = null
+                if (old != null) runBlocking { runCatching { old.close() } }
+                reader = runBlocking { stream.open(offset = offset, length = null) }
+                currentOffset = offset
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
+    init {
+        appSrc.set("format", Format.BYTES)
+        appSrc.size = stream.contentLength ?: -1L
+        appSrc.streamType = when {
+            stream.seekable && stream.contentLength != null -> AppSrc.StreamType.RANDOM_ACCESS
+            stream.seekable -> AppSrc.StreamType.SEEKABLE
+            else -> AppSrc.StreamType.STREAM
+        }
+        appSrc.connect(needData)
+        if (stream.seekable) appSrc.connect(seekData)
+    }
+
+    override fun close() {
+        synchronized(ioLock) {
+            if (closed) return
+            closed = true
+            runCatching { appSrc.disconnect(needData) }
+            runCatching { appSrc.disconnect(seekData) }
+            val old = reader
+            reader = null
+            if (old != null) runBlocking { runCatching { old.close() } }
+        }
+    }
 }
 
 private val gstInitLock = Any()

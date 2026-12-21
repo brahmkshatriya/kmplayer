@@ -36,6 +36,7 @@ private class WasmHlsController(private val hls: HlsExternal) : HlsJs {
     }
 }
 
+@Suppress("unused")
 private fun createHlsConfigJs(headersJson: String): JsAny = js("""(() => {
     const pairs = JSON.parse(headersJson);
     return {
@@ -56,6 +57,7 @@ private fun createHlsConfigJs(headersJson: String): JsAny = js("""(() => {
     };
 })()""")
 
+@Suppress("unused")
 private fun fetchMediaObjectUrlJs(
     uri: String,
     headersJson: String,
@@ -78,7 +80,57 @@ private fun fetchMediaObjectUrlJs(
         .catch(function(err) { onError(String((err && err.message) || err || 'Fetch failed')); });
 })()""")
 
+@Suppress("unused")
 private fun revokeMediaObjectUrlJs(url: String): Unit = js("URL.revokeObjectURL(url)")
+
+private fun createPartsArrayJs(): JsAny = js("[]")
+@Suppress("unused")
+private fun allocJsBytes(size: Int): JsAny = js("new Uint8Array(size)")
+@Suppress("unused")
+private fun setJsUint32(arr: JsAny, byteOffset: Int, value: Int): Unit = js("""(() => {
+    arr[byteOffset] = value & 255;
+    arr[byteOffset + 1] = (value >>> 8) & 255;
+    arr[byteOffset + 2] = (value >>> 16) & 255;
+    arr[byteOffset + 3] = (value >>> 24) & 255;
+})()""")
+@Suppress("unused")
+private fun setJsByte(arr: JsAny, index: Int, value: Int): Unit = js("(() => { arr[index] = value & 255; })()")
+@Suppress("unused")
+private fun pushJsPart(parts: JsAny, chunk: JsAny): Unit = js("(() => { parts.push(chunk); })()")
+@Suppress("unused")
+private fun finishBlobUrlJs(parts: JsAny, mimeType: String): String = js("""(() => {
+    const blob = mimeType ? new Blob(parts, { type: mimeType }) : new Blob(parts);
+    return URL.createObjectURL(blob);
+})()""")
+
+private class WasmBlobUrlBuilder : BlobUrlBuilder {
+    private val parts = createPartsArrayJs()
+
+    override fun append(chunk: ByteArray) {
+        val len = chunk.size
+        if (len == 0) return
+        val jsArr = allocJsBytes(len)
+        var i = 0
+        val wordLimit = len and 3.inv()
+        while (i < wordLimit) {
+            val packed = (chunk[i].toInt() and 0xff) or
+                ((chunk[i + 1].toInt() and 0xff) shl 8) or
+                ((chunk[i + 2].toInt() and 0xff) shl 16) or
+                ((chunk[i + 3].toInt() and 0xff) shl 24)
+            setJsUint32(jsArr, i, packed)
+            i += 4
+        }
+        while (i < len) {
+            setJsByte(jsArr, i, chunk[i].toInt() and 0xff)
+            i++
+        }
+        pushJsPart(parts, jsArr)
+    }
+
+    override fun finish(mimeType: String?): String = finishBlobUrlJs(parts, mimeType.orEmpty())
+}
+
+internal actual fun createBlobUrlBuilder(): BlobUrlBuilder = WasmBlobUrlBuilder()
 
 internal actual fun createHlsJs(headers: Map<String, String>): HlsJs? {
     if (!HlsExternal.isSupported()) return null

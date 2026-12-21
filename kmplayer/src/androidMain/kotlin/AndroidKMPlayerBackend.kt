@@ -1,8 +1,10 @@
 package dev.brahmkshatriya.kmplayer.internal
 
 import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -11,6 +13,10 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -19,13 +25,19 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzer
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzerConfig
 import dev.brahmkshatriya.kmplayer.KMBackendKind
+import dev.brahmkshatriya.kmplayer.KMByteReader
+import dev.brahmkshatriya.kmplayer.KMByteStream
 import dev.brahmkshatriya.kmplayer.KMMediaSource
 import dev.brahmkshatriya.kmplayer.KMMediaStatus
 import dev.brahmkshatriya.kmplayer.KMPlayerAndroid
@@ -33,9 +45,10 @@ import dev.brahmkshatriya.kmplayer.KMPlayerCapabilities
 import dev.brahmkshatriya.kmplayer.KMPlayerConfig
 import dev.brahmkshatriya.kmplayer.KMPlayerError
 import dev.brahmkshatriya.kmplayer.KMPlayerEvent
-import dev.brahmkshatriya.kmplayer.KMPlayerMaxVolume
+import dev.brahmkshatriya.kmplayer.KM_PLAYER_MAX_VOLUME
 import dev.brahmkshatriya.kmplayer.KMPlayerState
 import dev.brahmkshatriya.kmplayer.KMResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -43,11 +56,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
+@OptIn(UnstableApi::class)
 internal class AndroidKMPlayerBackend internal constructor(
     private val appContext: Context,
     internal val player: ExoPlayer,
@@ -59,7 +75,7 @@ internal class AndroidKMPlayerBackend internal constructor(
     private val handler = Handler(Looper.getMainLooper())
     private val mutableState = MutableStateFlow(KMPlayerState())
     private val mutableEvents = MutableSharedFlow<KMPlayerEvent>(extraBufferCapacity = 16)
-    private var closed = false
+    @Volatile private var closed = false
     private var requestedVolume = 100.0
     private var muted = false
 
@@ -175,45 +191,73 @@ internal class AndroidKMPlayerBackend internal constructor(
     }
 
     override suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> {
-        val headers = source.headers.toMap()
-        return action {
-            analyzer?.reset()
-            val itemBuilder = MediaItem.Builder().setUri(source.uri)
-            val mime = source.mimeType ?: if (source.isHls) MimeTypes.APPLICATION_M3U8 else null
-            mime?.let(itemBuilder::setMimeType)
-            val mediaItem = itemBuilder.build()
-            if (headers.isEmpty()) {
-                player.setMediaItem(mediaItem)
-            } else {
-                val userAgent = headers.entries
-                    .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
-                    ?.value
-                val requestHeaders = headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
-                val httpFactory = DefaultHttpDataSource.Factory()
-                    .setAllowCrossProtocolRedirects(true)
-                    .apply {
-                        if (userAgent != null) setUserAgent(userAgent)
-                        if (requestHeaders.isNotEmpty()) setDefaultRequestProperties(requestHeaders)
-                    }
-                val dataSourceFactory = DefaultDataSource.Factory(appContext, httpFactory)
-                val mediaSource = DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(mediaItem)
-                player.setMediaSource(mediaSource)
+        if (closed) return KMResult.Failure(KMPlayerError("released", "KMPlayer has been released"))
+        return withContext(Dispatchers.Main.immediate) {
+            action {
+                analyzer?.reset()
+                if (!source.isRaw && !source.isMerged && source.headers.isEmpty()) {
+                    player.setMediaItem(buildMediaItem(source))
+                } else {
+                    player.setMediaSource(buildMediaSource(source))
+                }
+                player.playWhenReady = playWhenReady
+                mutableState.update {
+                    it.copy(
+                        mediaStatus = KMMediaStatus.Opening,
+                        playWhenReady = playWhenReady,
+                        position = Duration.ZERO,
+                        duration = null,
+                        seekable = false,
+                        bufferedPosition = null,
+                        uri = source.uri,
+                        error = null,
+                    )
+                }
+                player.prepare()
             }
-            player.playWhenReady = playWhenReady
-            mutableState.update {
-                it.copy(
-                    mediaStatus = KMMediaStatus.Opening,
-                    playWhenReady = playWhenReady,
-                    position = Duration.ZERO,
-                    duration = null,
-                    seekable = false,
-                    bufferedPosition = null,
-                    uri = source.uri,
-                    error = null,
-                )
-            }
-            player.prepare()
         }
+    }
+
+    private fun buildMediaItem(source: KMMediaSource): MediaItem {
+        val itemBuilder = MediaItem.Builder().setUri(source.uri)
+        val mime = source.mimeType ?: if (source.isHls) MimeTypes.APPLICATION_M3U8 else null
+        mime?.let(itemBuilder::setMimeType)
+        return itemBuilder.build()
+    }
+
+    private fun buildMediaSource(source: KMMediaSource): MediaSource {
+        if (source.isMerged) {
+            val videoSource = buildMediaSource(requireNotNull(source.mergedVideo))
+            val audioSource = buildMediaSource(requireNotNull(source.mergedAudio))
+            return MergingMediaSource(
+                /* adjustPeriodTimeOffsets = */ true,
+                /* clipDurations = */ true,
+                videoSource,
+                audioSource,
+            )
+        }
+        val mediaItem = buildMediaItem(source)
+        val rawStream = source.rawStream
+        if (rawStream != null) {
+            val factory = DataSource.Factory { KMRawByteStreamDataSource(rawStream) }
+            return DefaultMediaSourceFactory(factory).createMediaSource(mediaItem)
+        }
+        val headers = source.headers.toMap()
+        if (headers.isEmpty()) {
+            return DefaultMediaSourceFactory(appContext).createMediaSource(mediaItem)
+        }
+        val userAgent = headers.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+        val requestHeaders = headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .apply {
+                if (userAgent != null) setUserAgent(userAgent)
+                if (requestHeaders.isNotEmpty()) setDefaultRequestProperties(requestHeaders)
+            }
+        val dataSourceFactory = DefaultDataSource.Factory(appContext, httpFactory)
+        return DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(mediaItem)
     }
 
     override fun play(): KMResult<Unit> = action {
@@ -238,19 +282,19 @@ internal class AndroidKMPlayerBackend internal constructor(
     }
 
     override fun setVolume(volume: Double): KMResult<Unit> {
-        if (!volume.isFinite() || volume !in 0.0..KMPlayerMaxVolume) {
-            return KMResult.Failure(KMPlayerError("invalid-volume", "volume must be between 0 and ${KMPlayerMaxVolume.toInt()}"))
+        if (!volume.isFinite() || volume !in 0.0..KM_PLAYER_MAX_VOLUME) {
+            return KMResult.Failure(KMPlayerError("invalid-volume", "volume must be between 0 and ${KM_PLAYER_MAX_VOLUME.toInt()}"))
         }
-        requestedVolume = volume
         return action {
+            requestedVolume = volume
             applyVolume()
             mutableState.update { it.copy(volume = requestedVolume) }
         }
     }
 
     override fun setMuted(muted: Boolean): KMResult<Unit> {
-        this.muted = muted
         return action {
+            this.muted = muted
             applyVolume()
             mutableState.update { it.copy(muted = muted) }
         }
@@ -277,8 +321,10 @@ internal class AndroidKMPlayerBackend internal constructor(
         if (enabled && !videoAllowed) {
             return KMResult.Failure(KMPlayerError("video-disabled", "Video is disabled for this player."))
         }
-        videoEnabled = enabled
-        return action { applyVideoMode(enabled) }
+        return action {
+            videoEnabled = enabled
+            applyVideoMode(enabled)
+        }
     }
 
     private fun applyAudioOffloadPolicy() {
@@ -327,15 +373,136 @@ internal class AndroidKMPlayerBackend internal constructor(
     private fun action(block: () -> Unit): KMResult<Unit> {
         if (closed) return KMResult.Failure(KMPlayerError("released", "KMPlayer has been released"))
         return try {
-            if (Looper.myLooper() == Looper.getMainLooper()) block() else handler.post(block)
-            KMResult.Success(Unit)
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                block()
+                KMResult.Success(Unit)
+            } else {
+                val posted = handler.post {
+                    if (closed) return@post
+                    try {
+                        block()
+                    } catch (error: Throwable) {
+                        val kmError = KMPlayerError("media3", error.message ?: "Media3 operation failed", error)
+                        mutableState.update { it.copy(mediaStatus = KMMediaStatus.Error, isBuffering = false, error = kmError) }
+                        mutableEvents.tryEmit(KMPlayerEvent.PlaybackError(kmError))
+                    }
+                }
+                if (posted) KMResult.Success(Unit)
+                else KMResult.Failure(KMPlayerError("media3", "Main looper is unavailable for Media3 operation"))
+            }
         } catch (error: Throwable) {
             KMResult.Failure(KMPlayerError("media3", error.message ?: "Media3 operation failed", error))
         }
     }
 }
 
+/** Media3 [DataSource] backed by a caller-supplied [KMByteStream]. */
+@OptIn(UnstableApi::class)
+internal class KMRawByteStreamDataSource(
+    private val stream: KMByteStream,
+) : BaseDataSource(/* isNetwork = */ false) {
+    private var openedUri: Uri? = null
+    private var reader: KMByteReader? = null
+    private var buffered: ByteArray? = null
+    private var bufferedOffset: Int = 0
+    private var bytesRemaining: Long = C.LENGTH_UNSET.toLong()
+    private var opened: Boolean = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        openedUri = dataSpec.uri
+        transferInitializing(dataSpec)
+        val offset = dataSpec.position
+        if (offset > 0L && !stream.seekable) {
+            throw IOException("KMByteStream is not seekable")
+        }
+        val requestedLength = dataSpec.length.takeIf { it != C.LENGTH_UNSET.toLong() }
+        reader = try {
+            runBlocking { stream.open(offset = offset, length = requestedLength) }
+        } catch (error: Throwable) {
+            throw IOException(error.message ?: "Failed to open KMByteStream", error)
+        }
+        buffered = null
+        bufferedOffset = 0
+        val totalLength = stream.contentLength
+        bytesRemaining = when {
+            requestedLength != null && totalLength != null ->
+                minOf(requestedLength, (totalLength - offset).coerceAtLeast(0L))
+            requestedLength != null -> requestedLength
+            totalLength != null -> (totalLength - offset).coerceAtLeast(0L)
+            else -> C.LENGTH_UNSET.toLong()
+        }
+        opened = true
+        transferStarted(dataSpec)
+        return bytesRemaining
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
+        val activeReader = reader ?: return C.RESULT_END_OF_INPUT
+        var chunk = buffered
+        while (chunk == null || bufferedOffset >= chunk.size) {
+            val maxRead = if (bytesRemaining == C.LENGTH_UNSET.toLong()) {
+                64 * 1024
+            } else {
+                minOf(bytesRemaining, 64L * 1024L).toInt().coerceAtLeast(1)
+            }
+            val next = try {
+                runBlocking { activeReader.read(maxRead) }
+            } catch (error: Throwable) {
+                throw IOException(error.message ?: "Failed reading KMByteStream", error)
+            } ?: return C.RESULT_END_OF_INPUT
+            if (next.isEmpty()) continue
+            chunk = next
+            buffered = next
+            bufferedOffset = 0
+        }
+        val available = chunk.size - bufferedOffset
+        val limit = if (bytesRemaining == C.LENGTH_UNSET.toLong()) {
+            minOf(length, available)
+        } else {
+            minOf(length.toLong(), available.toLong(), bytesRemaining).toInt()
+        }
+        if (limit <= 0) return C.RESULT_END_OF_INPUT
+        System.arraycopy(chunk, bufferedOffset, buffer, offset, limit)
+        bufferedOffset += limit
+        if (bufferedOffset >= chunk.size) {
+            buffered = null
+            bufferedOffset = 0
+        }
+        if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+            bytesRemaining -= limit.toLong()
+        }
+        bytesTransferred(limit)
+        return limit
+    }
+
+    override fun getUri(): Uri? = openedUri
+
+    override fun close() {
+        val activeReader = reader
+        reader = null
+        buffered = null
+        bufferedOffset = 0
+        bytesRemaining = C.LENGTH_UNSET.toLong()
+        try {
+            if (activeReader != null) {
+                runBlocking { activeReader.close() }
+            }
+        } catch (error: Throwable) {
+            throw IOException(error.message ?: "Failed closing KMByteStream", error)
+        } finally {
+            openedUri = null
+            if (opened) {
+                opened = false
+                transferEnded()
+            }
+        }
+    }
+}
+
 /** A PCM tee only copies samples while analysis is requested. */
+@OptIn(UnstableApi::class)
 internal class KMAndroidAudioTap : TeeAudioProcessor.AudioBufferSink {
     @Volatile var analyzer: KMPcmSpectrumAnalyzer? = null
     private var rate = 0
@@ -374,6 +541,7 @@ internal class KMAndroidAudioTap : TeeAudioProcessor.AudioBufferSink {
 }
 
 /** Applies linear PCM software gain above 100% with clipping after the analysis tap. */
+@OptIn(UnstableApi::class)
 internal class KMAndroidGainAudioProcessor : BaseAudioProcessor() {
     @Volatile var gain: Float = 1f
 
@@ -464,6 +632,7 @@ internal class KMAndroidGainAudioProcessor : BaseAudioProcessor() {
     }
 }
 
+@OptIn(UnstableApi::class)
 internal class KMAnalysisRenderersFactory(
     context: Context,
     private val tap: KMAndroidAudioTap,
@@ -476,10 +645,11 @@ internal class KMAnalysisRenderersFactory(
     ): AudioSink = DefaultAudioSink.Builder(context)
         .setEnableFloatOutput(enableFloatOutput)
         .setEnableAudioOutputPlaybackParameters(enableAudioTrackPlaybackParams)
-        .setAudioProcessors(arrayOf<AudioProcessor>(TeeAudioProcessor(tap), gainProcessor))
+        .setAudioProcessors(arrayOf(TeeAudioProcessor(tap), gainProcessor))
         .build()
 }
 
+@OptIn(UnstableApi::class)
 internal actual fun createPlatformKMPlayerBackend(config: KMPlayerConfig): KMResult<KMPlayerBackend> {
     val context = KMPlayerAndroid.applicationContext
         ?: return KMResult.Failure(
@@ -493,35 +663,46 @@ internal actual fun createPlatformKMPlayerBackend(config: KMPlayerConfig): KMRes
         val audioTap = KMAndroidAudioTap()
         val gainProcessor = KMAndroidGainAudioProcessor()
         val renderersFactory = KMAnalysisRenderersFactory(context, audioTap, gainProcessor)
-        val player = if (Looper.myLooper() == Looper.getMainLooper()) {
-            ExoPlayer.Builder(context, renderersFactory).setLooper(Looper.getMainLooper()).build()
+        val mainLooper = Looper.getMainLooper()
+        val buildOnMain = {
+            var builtPlayer: ExoPlayer? = null
+            try {
+                builtPlayer = ExoPlayer.Builder(context, renderersFactory).setLooper(mainLooper).build()
+                AndroidKMPlayerBackend(
+                    appContext = context.applicationContext,
+                    player = builtPlayer,
+                    videoAllowed = config.audioOnly != true,
+                    initialVideoEnabled = config.audioOnly == false,
+                    audioTap = audioTap,
+                    gainProcessor = gainProcessor,
+                )
+            } catch (error: Throwable) {
+                runCatching { builtPlayer?.release() }
+                throw error
+            }
+        }
+        val backend = if (Looper.myLooper() == mainLooper) {
+            buildOnMain()
         } else {
-            var created: ExoPlayer? = null
+            var created: AndroidKMPlayerBackend? = null
             var failure: Throwable? = null
-            val latch = java.util.concurrent.CountDownLatch(1)
-            Handler(Looper.getMainLooper()).post {
+            val latch = CountDownLatch(1)
+            if (!Handler(mainLooper).post {
                 try {
-                    created = ExoPlayer.Builder(context, renderersFactory).setLooper(Looper.getMainLooper()).build()
+                    created = buildOnMain()
                 } catch (error: Throwable) {
                     failure = error
                 } finally {
                     latch.countDown()
                 }
+            }) {
+                throw IllegalStateException("Main looper is unavailable to initialize Media3 player")
             }
             latch.await()
             failure?.let { throw it }
             checkNotNull(created)
         }
-        KMResult.Success(
-            AndroidKMPlayerBackend(
-                appContext = context.applicationContext,
-                player = player,
-                videoAllowed = config.audioOnly != true,
-                initialVideoEnabled = config.audioOnly == false,
-                audioTap = audioTap,
-                gainProcessor = gainProcessor,
-            ),
-        )
+        KMResult.Success(backend)
     } catch (error: Throwable) {
         KMResult.Failure(KMPlayerError("media3-init", error.message ?: "Unable to create Media3 player", error))
     }

@@ -18,6 +18,7 @@ private external interface WasmAnalyzerHandle : JsAny {
     fun close()
 }
 
+@Suppress("unused")
 private fun openHandle(
     media: HTMLMediaElement,
     fftSize: Int,
@@ -56,6 +57,7 @@ private fun openHandle(
     };
 })()""")
 
+@Suppress("unused")
 private fun attachWasmGain(media: HTMLMediaElement, gain: Double): Boolean = js("""(() => {
     if (!globalThis.AudioContext && !globalThis.webkitAudioContext) return false;
     const cache = globalThis.__kmplayerAudioSourceCache ||
@@ -77,12 +79,14 @@ private fun attachWasmGain(media: HTMLMediaElement, gain: Double): Boolean = js(
     return true;
 })()""")
 
+@Suppress("unused")
 private fun setWasmGain(media: HTMLMediaElement, gain: Double): Unit = js("""(() => {
     const cache = globalThis.__kmplayerAudioSourceCache;
     const record = cache && cache.get(media);
     if (record) record.gainNode.gain.value = gain;
 })()""")
 
+@Suppress("unused")
 private fun hasWasmRecord(media: HTMLMediaElement): Boolean = js("""(() => {
     const cache = globalThis.__kmplayerAudioSourceCache;
     return Boolean(cache && cache.get(media));
@@ -105,6 +109,7 @@ internal actual fun releaseWebAudioMedia(media: HTMLMediaElement) {
     closeWebAudioMedia(media)
 }
 
+@Suppress("unused")
 private fun closeWebAudioMedia(media: HTMLMediaElement): Unit = js("""(() => {
     const cache = globalThis.__kmplayerAudioSourceCache;
     const record = cache && cache.get(media);
@@ -119,6 +124,7 @@ internal actual fun resumeWebAudioMedia(media: HTMLMediaElement) {
     resumeWasmAudioMedia(media)
 }
 
+@Suppress("unused")
 private fun resumeWasmAudioMedia(media: HTMLMediaElement): Unit = js("""(() => {
     const cache = globalThis.__kmplayerAudioSourceCache;
     const record = cache && cache.get(media);

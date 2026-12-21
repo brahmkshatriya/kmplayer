@@ -38,4 +38,49 @@ class KMMediaSourceTest {
             }
         }
     }
+
+    @Test
+    fun buildsAndValidatesRawAndMergedSources() {
+        val dummyStream = object : KMByteStream {
+            override val contentLength: Long = 16L
+            override val seekable: Boolean = true
+            override suspend fun open(offset: Long, length: Long?): KMByteReader = error("unused")
+        }
+
+        val raw = KMMediaSource.raw(dummyStream, mimeType = "audio/wav")
+        assertTrue(raw.isRaw)
+        assertFalse(raw.isMerged)
+        assertFalse(raw.isHls)
+        assertEquals("audio/wav", raw.mimeType)
+
+        val audio = KMMediaSource("https://example.com/audio.m4a", mimeType = "audio/mp4")
+        val video = KMMediaSource("https://example.com/video.mp4", mimeType = "video/mp4")
+        val merged = KMMediaSource.merged(audio = audio, video = video)
+        assertTrue(merged.isMerged)
+        assertFalse(merged.isRaw)
+        assertFalse(merged.isHls)
+        assertEquals("video/mp4", merged.mimeType)
+        assertEquals(audio, merged.mergedAudio)
+        assertEquals(video, merged.mergedVideo)
+
+        val mergedRaw = KMMediaSource.merged(audio = raw, video = video)
+        assertTrue(mergedRaw.isMerged)
+        assertFalse(mergedRaw.isRaw)
+
+        assertFailsWith<IllegalArgumentException> {
+            KMMediaSource("https://example.com/x", mergedAudio = audio, mergedVideo = null)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            KMMediaSource("https://example.com/x", mergedAudio = null, mergedVideo = video)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            KMMediaSource("https://example.com/x", rawStream = dummyStream, mergedAudio = audio, mergedVideo = video)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            KMMediaSource.merged(audio = merged, video = video)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            KMMediaSource.raw(dummyStream, uri = "   ")
+        }
+    }
 }

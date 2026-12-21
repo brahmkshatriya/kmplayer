@@ -81,6 +81,7 @@ private:
 };
 
 struct KMHeaderProxy;
+struct KMRawStreamProxy;
 
 struct kmplayer_mf_player {
     KMIMFMediaEngine *engine = nullptr;
@@ -102,6 +103,7 @@ struct kmplayer_mf_player {
     double volume = 1.0;
     bool muted = false;
     KMHeaderProxy *header_proxy = nullptr;
+    KMRawStreamProxy *raw_proxy = nullptr;
 };
 
 static void km_copy_message(char *destination, size_t size, const char *source) {
@@ -806,6 +808,354 @@ private:
     std::vector<SOCKET> active_clients_;
 };
 
+static std::string km_mime_extension(const std::string &mime) {
+    const size_t semi = mime.find(';');
+    const std::string base = km_ascii_lower(km_trim_ascii(semi == std::string::npos ? mime : mime.substr(0, semi)));
+    if (base == "audio/mpeg" || base == "audio/mp3") return ".mp3";
+    if (base == "audio/mp4" || base == "audio/aac" || base == "audio/x-m4a" || base == "audio/m4a") return ".m4a";
+    if (base == "audio/ogg" || base == "audio/opus" || base == "application/ogg") return ".ogg";
+    if (base == "audio/flac" || base == "audio/x-flac") return ".flac";
+    if (base == "audio/wav" || base == "audio/x-wav" || base == "audio/wave") return ".wav";
+    if (base == "audio/webm") return ".webm";
+    if (base == "video/mp4") return ".mp4";
+    if (base == "video/webm") return ".webm";
+    if (base == "video/x-matroska") return ".mkv";
+    if (base == "video/quicktime") return ".mov";
+    if (base == "video/mp2t") return ".ts";
+    if (base == "application/vnd.apple.mpegurl" || base == "application/x-mpegurl") return ".m3u8";
+    return std::string();
+}
+
+static bool km_parse_byte_range(
+    const std::string &header,
+    int64_t total_length,
+    int64_t &out_start,
+    int64_t &out_end
+) {
+    if (header.size() < 6 || !km_equals_ignore_case(header.substr(0, 6), "bytes=")) return false;
+    std::string spec = header.substr(6);
+    const size_t comma = spec.find(',');
+    if (comma != std::string::npos) spec = spec.substr(0, comma);
+    spec = km_trim_ascii(spec);
+    const size_t dash = spec.find('-');
+    if (dash == std::string::npos) return false;
+    const std::string start_str = km_trim_ascii(spec.substr(0, dash));
+    const std::string end_str = km_trim_ascii(spec.substr(dash + 1));
+
+    if (start_str.empty()) {
+        if (end_str.empty() || total_length <= 0) return false;
+        char *ep = nullptr;
+        const long long suffix = std::strtoll(end_str.c_str(), &ep, 10);
+        if (!ep || *ep != '\0' || suffix <= 0) return false;
+        out_start = suffix >= total_length ? 0 : total_length - suffix;
+        out_end = total_length - 1;
+        return true;
+    }
+
+    char *sp = nullptr;
+    const long long start = std::strtoll(start_str.c_str(), &sp, 10);
+    if (!sp || *sp != '\0' || start < 0) return false;
+    if (total_length >= 0 && start >= total_length) return false;
+
+    if (end_str.empty()) {
+        out_start = start;
+        out_end = total_length >= 0 ? (total_length - 1) : -1;
+        return true;
+    }
+
+    char *ep = nullptr;
+    const long long end = std::strtoll(end_str.c_str(), &ep, 10);
+    if (!ep || *ep != '\0' || end < start) return false;
+    out_start = start;
+    out_end = (total_length >= 0 && end >= total_length) ? (total_length - 1) : end;
+    return true;
+}
+
+struct KMRawStreamProxy {
+    bool start(
+        const std::string &mime_type,
+        const kmplayer_mf_raw_callbacks &callbacks,
+        std::string &out_local_url
+    ) {
+        stop(false);
+        if (!callbacks.open || !callbacks.read || !callbacks.close_reader) return false;
+
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+        wsa_initialized_ = true;
+
+        GUID guid{};
+        if (FAILED(CoCreateGuid(&guid))) {
+            stop(false);
+            return false;
+        }
+        char token_buf[40]{};
+        std::snprintf(
+            token_buf,
+            sizeof(token_buf),
+            "%08lx%04x%04x%02x%02x%02x%02x%02x%02x%02x%02x",
+            static_cast<unsigned long>(guid.Data1),
+            static_cast<unsigned long>(guid.Data2),
+            static_cast<unsigned long>(guid.Data3),
+            static_cast<unsigned int>(guid.Data4[0]),
+            static_cast<unsigned int>(guid.Data4[1]),
+            static_cast<unsigned int>(guid.Data4[2]),
+            static_cast<unsigned int>(guid.Data4[3]),
+            static_cast<unsigned int>(guid.Data4[4]),
+            static_cast<unsigned int>(guid.Data4[5]),
+            static_cast<unsigned int>(guid.Data4[6]),
+            static_cast<unsigned int>(guid.Data4[7])
+        );
+        token_ = token_buf;
+        content_type_ = mime_type.empty() ? "application/octet-stream" : mime_type;
+        cb_ = callbacks;
+
+        SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener == INVALID_SOCKET) {
+            stop(false);
+            return false;
+        }
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(listener, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == SOCKET_ERROR ||
+            listen(listener, SOMAXCONN) == SOCKET_ERROR) {
+            closesocket(listener);
+            stop(false);
+            return false;
+        }
+        int addr_len = sizeof(addr);
+        if (getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &addr_len) == SOCKET_ERROR) {
+            closesocket(listener);
+            stop(false);
+            return false;
+        }
+        port_ = ntohs(addr.sin_port);
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            listen_socket_ = listener;
+        }
+        stopping_.store(false);
+        owns_callback_ = true;
+        accept_thread_ = std::thread([this]() { accept_loop(); });
+        out_local_url = "http://127.0.0.1:" + std::to_string(port_) + "/" + token_ +
+            "/media" + km_mime_extension(content_type_);
+        return true;
+    }
+
+    void release_ownership() {
+        owns_callback_ = false;
+    }
+
+    void stop(bool invoke_destroy = true) {
+        stopping_.store(true);
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (listen_socket_ != INVALID_SOCKET) {
+                closesocket(listen_socket_);
+                listen_socket_ = INVALID_SOCKET;
+            }
+            for (SOCKET s : active_clients_) {
+                if (s != INVALID_SOCKET) closesocket(s);
+            }
+            active_clients_.clear();
+        }
+        if (accept_thread_.joinable()) accept_thread_.join();
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            to_join.swap(workers_);
+        }
+        for (auto &worker : to_join) {
+            if (worker.joinable()) worker.join();
+        }
+        if (invoke_destroy && owns_callback_ && cb_.destroy) {
+            owns_callback_ = false;
+            cb_.destroy(cb_.user_data);
+            cb_.destroy = nullptr;
+            cb_.user_data = nullptr;
+        }
+        if (wsa_initialized_) {
+            WSACleanup();
+            wsa_initialized_ = false;
+        }
+    }
+
+    ~KMRawStreamProxy() {
+        stop(true);
+    }
+
+private:
+    void accept_loop() {
+        for (;;) {
+            SOCKET listener = INVALID_SOCKET;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                listener = listen_socket_;
+            }
+            if (listener == INVALID_SOCKET || stopping_.load()) break;
+            SOCKET client = accept(listener, nullptr, nullptr);
+            if (client == INVALID_SOCKET) break;
+            if (stopping_.load()) {
+                closesocket(client);
+                break;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (stopping_.load()) {
+                    closesocket(client);
+                    break;
+                }
+                active_clients_.push_back(client);
+                workers_.emplace_back([this, client]() { handle_client(client); });
+            }
+        }
+    }
+
+    void finish_client(SOCKET sock) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = std::find(active_clients_.begin(), active_clients_.end(), sock);
+        if (it != active_clients_.end()) {
+            closesocket(*it);
+            active_clients_.erase(it);
+        }
+    }
+
+    void handle_client(SOCKET sock) {
+        std::string raw_request;
+        raw_request.reserve(4096);
+        char recv_buf[4096];
+        size_t header_end = std::string::npos;
+        while (raw_request.size() < 65536) {
+            const int n = recv(sock, recv_buf, sizeof(recv_buf), 0);
+            if (n <= 0) break;
+            raw_request.append(recv_buf, static_cast<size_t>(n));
+            header_end = raw_request.find("\r\n\r\n");
+            if (header_end != std::string::npos) break;
+        }
+        if (header_end == std::string::npos) {
+            send_simple_http_error(sock, 400, "Bad Request");
+            finish_client(sock);
+            return;
+        }
+
+        const size_t first_crlf = raw_request.find("\r\n");
+        const std::string req_line = raw_request.substr(0, first_crlf);
+        const size_t sp1 = req_line.find(' ');
+        const size_t sp2 = sp1 == std::string::npos ? std::string::npos : req_line.find(' ', sp1 + 1);
+        if (sp1 == std::string::npos || sp2 == std::string::npos) {
+            send_simple_http_error(sock, 400, "Bad Request");
+            finish_client(sock);
+            return;
+        }
+        const std::string method = req_line.substr(0, sp1);
+        const std::string target = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+        if (method != "GET" && method != "HEAD") {
+            send_simple_http_error(sock, 405, "Method Not Allowed");
+            finish_client(sock);
+            return;
+        }
+        const std::string expected_prefix = "/" + token_ + "/";
+        if (target.rfind(expected_prefix, 0) != 0) {
+            send_simple_http_error(sock, 403, "Forbidden");
+            finish_client(sock);
+            return;
+        }
+
+        std::string range_header;
+        size_t pos = first_crlf + 2;
+        while (pos < header_end) {
+            const size_t next = raw_request.find("\r\n", pos);
+            const size_t end = (next == std::string::npos || next > header_end) ? header_end : next;
+            const std::string line = raw_request.substr(pos, end - pos);
+            const size_t colon = line.find(':');
+            if (colon != std::string::npos) {
+                const std::string name = km_trim_ascii(line.substr(0, colon));
+                if (km_equals_ignore_case(name, "Range")) {
+                    range_header = km_trim_ascii(line.substr(colon + 1));
+                }
+            }
+            if (next == std::string::npos || next >= header_end) break;
+            pos = next + 2;
+        }
+
+        const int64_t total_len = cb_.content_length;
+        int64_t start = 0;
+        int64_t end = total_len > 0 ? (total_len - 1) : -1;
+        bool partial = false;
+
+        if (!range_header.empty() && cb_.seekable) {
+            if (!km_parse_byte_range(range_header, total_len, start, end)) {
+                std::string resp = "HTTP/1.1 416 Range Not Satisfiable\r\n";
+                if (total_len >= 0) resp += "Content-Range: bytes */" + std::to_string(total_len) + "\r\n";
+                resp += "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                send_all(sock, resp.data(), resp.size());
+                finish_client(sock);
+                return;
+            }
+            partial = true;
+        }
+
+        int64_t length_to_send = -1;
+        if (partial && end >= start) {
+            length_to_send = end - start + 1;
+        } else if (!partial && total_len >= 0) {
+            length_to_send = total_len;
+        }
+
+        std::string resp = partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n";
+        resp += "Content-Type: " + content_type_ + "\r\n";
+        resp += std::string("Accept-Ranges: ") + (cb_.seekable ? "bytes" : "none") + "\r\n";
+        if (partial && end >= start) {
+            resp += "Content-Range: bytes " + std::to_string(start) + "-" + std::to_string(end) + "/" +
+                (total_len >= 0 ? std::to_string(total_len) : "*") + "\r\n";
+        }
+        if (length_to_send >= 0) {
+            resp += "Content-Length: " + std::to_string(length_to_send) + "\r\n";
+        }
+        resp += "Connection: close\r\n\r\n";
+        if (!send_all(sock, resp.data(), resp.size()) || method == "HEAD" || length_to_send == 0) {
+            finish_client(sock);
+            return;
+        }
+
+        void *reader = cb_.open(cb_.user_data, start, length_to_send);
+        if (!reader) {
+            finish_client(sock);
+            return;
+        }
+        uint8_t buf[65536];
+        int64_t remaining = length_to_send;
+        while (!stopping_.load()) {
+            int to_read = static_cast<int>(sizeof(buf));
+            if (remaining >= 0) {
+                if (remaining == 0) break;
+                if (remaining < to_read) to_read = static_cast<int>(remaining);
+            }
+            const int n = cb_.read(reader, buf, to_read);
+            if (n <= 0) break;
+            if (!send_all(sock, reinterpret_cast<const char *>(buf), static_cast<size_t>(n))) break;
+            if (remaining >= 0) remaining -= n;
+        }
+        cb_.close_reader(reader);
+        finish_client(sock);
+    }
+
+    std::mutex mu_;
+    std::atomic<bool> stopping_{false};
+    bool wsa_initialized_ = false;
+    bool owns_callback_ = false;
+    SOCKET listen_socket_ = INVALID_SOCKET;
+    unsigned short port_ = 0;
+    std::string token_;
+    std::string content_type_;
+    kmplayer_mf_raw_callbacks cb_{};
+    std::thread accept_thread_;
+    std::vector<std::thread> workers_;
+    std::vector<SOCKET> active_clients_;
+};
+
 static void km_queue(kmplayer_mf_player *player, LONG flag) {
     if (player) InterlockedOr(&player->pending, flag);
 }
@@ -1045,6 +1395,11 @@ void kmplayer_mf_player_destroy(kmplayer_mf_player *player) {
         delete player->header_proxy;
         player->header_proxy = nullptr;
     }
+    if (player->raw_proxy) {
+        player->raw_proxy->stop(true);
+        delete player->raw_proxy;
+        player->raw_proxy = nullptr;
+    }
     if (player->audio_tap) {
         player->audio_tap->enable(false);
         player->audio_tap->Release();
@@ -1096,6 +1451,11 @@ int kmplayer_mf_player_load_with_headers(
         delete player->header_proxy;
         player->header_proxy = nullptr;
     }
+    if (player->raw_proxy) {
+        player->raw_proxy->stop(true);
+        delete player->raw_proxy;
+        player->raw_proxy = nullptr;
+    }
 
     std::string effective_uri = uri_utf8;
     if (header_count > 0 && header_names && header_values && km_starts_with_http(uri_utf8)) {
@@ -1133,6 +1493,65 @@ int kmplayer_mf_player_load_with_headers(
 
 int kmplayer_mf_player_load(kmplayer_mf_player *player, const char *uri_utf8, int play_when_ready) {
     return kmplayer_mf_player_load_with_headers(player, uri_utf8, nullptr, nullptr, 0, play_when_ready);
+}
+
+int kmplayer_mf_player_load_raw(
+    kmplayer_mf_player *player,
+    const char *mime_type_utf8,
+    const kmplayer_mf_raw_callbacks *raw,
+    int play_when_ready
+) {
+    if (!player || !player->engine || !raw || !raw->open || !raw->read || !raw->close_reader) return 0;
+
+    InterlockedExchange(&player->pending, 0);
+    InterlockedExchange(&player->last_error, 0);
+    player->engine->Pause();
+    if (player->header_proxy) {
+        player->header_proxy->stop();
+        delete player->header_proxy;
+        player->header_proxy = nullptr;
+    }
+    if (player->raw_proxy) {
+        player->raw_proxy->stop(true);
+        delete player->raw_proxy;
+        player->raw_proxy = nullptr;
+    }
+
+    auto *proxy = new (std::nothrow) KMRawStreamProxy();
+    std::string local_url;
+    const std::string mime = mime_type_utf8 ? mime_type_utf8 : "";
+    if (!proxy || !proxy->start(mime, *raw, local_url)) {
+        if (proxy) {
+            proxy->release_ownership();
+            delete proxy;
+        }
+        return 0;
+    }
+
+    const std::wstring uri = km_utf8_to_wide(local_url.c_str());
+    if (uri.empty()) {
+        proxy->release_ownership();
+        delete proxy;
+        return 0;
+    }
+
+    player->engine->SetAutoPlay(play_when_ready ? TRUE : FALSE);
+    BSTR source = SysAllocStringLen(uri.data(), static_cast<UINT>(uri.size()));
+    if (!source) {
+        proxy->release_ownership();
+        delete proxy;
+        return 0;
+    }
+    if (player->audio_tap) player->audio_tap->reset();
+    const HRESULT hr = player->engine->SetSource(source);
+    SysFreeString(source);
+    if (FAILED(hr)) {
+        proxy->release_ownership();
+        delete proxy;
+        return 0;
+    }
+    player->raw_proxy = proxy;
+    return 1;
 }
 
 int kmplayer_mf_player_play(kmplayer_mf_player *player) {

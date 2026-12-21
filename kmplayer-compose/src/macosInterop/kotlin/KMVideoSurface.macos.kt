@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class)
 
 package dev.brahmkshatriya.kmplayer.compose
 
@@ -8,6 +8,7 @@ import androidx.compose.ui.viewinterop.AppKitView
 import dev.brahmkshatriya.kmplayer.KMPlayer
 import dev.brahmkshatriya.kmplayer.KMVideoScale
 import dev.brahmkshatriya.kmplayer.avPlayer
+import kotlinx.cinterop.ExperimentalForeignApi
 import platform.AVFoundation.AVLayerVideoGravityResize
 import platform.AVFoundation.AVLayerVideoGravityResizeAspect
 import platform.AVFoundation.AVLayerVideoGravityResizeAspectFill

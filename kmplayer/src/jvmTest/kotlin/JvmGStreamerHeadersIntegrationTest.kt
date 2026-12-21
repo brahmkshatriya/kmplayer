@@ -31,8 +31,8 @@ class JvmGStreamerHeadersIntegrationTest {
         val wavBytes = createSilentWavBytes()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { exchange ->
-            val headers = exchange.requestHeaders.entries.associate { (k, v) ->
-                k.lowercase() to v.joinToString(", ")
+            val headers = exchange.requestHeaders.entries.associate { (key, value) ->
+                key.lowercase() to value.joinToString(", ")
             }
             captured += RecordedRequest(exchange.requestURI.path, headers)
             exchange.responseHeaders.add("Content-Type", "audio/wav")

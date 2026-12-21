@@ -8,19 +8,25 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 internal class BrowserKMMediaCache(private val config: KMCacheConfig) : KMMediaCache {
     private val objectUrls = mutableSetOf<String>()
     private val cacheName = config.browserCacheName()
+    private var closed = false
 
     override suspend fun cachedUri(sourceUrl: String, headers: Map<String, String>): String? {
-        if (headers.isNotEmpty()) return null
+        if (closed || headers.isNotEmpty()) return null
         return suspendCancellableCoroutine { continuation ->
             browserCachedMedia(cacheName, sourceUrl) { uri ->
-                if (uri != null) objectUrls += uri
-                if (continuation.isActive) continuation.resume(uri)
+                if (!closed && continuation.isActive) {
+                    if (uri != null) objectUrls += uri
+                    continuation.resume(uri)
+                } else {
+                    if (uri != null) browserReleaseMedia(uri)
+                    if (continuation.isActive) continuation.resume(null)
+                }
             }
         }
     }
 
     override suspend fun store(sourceUrl: String, headers: Map<String, String>) {
-        if (headers.isNotEmpty()) return
+        if (closed || headers.isNotEmpty()) return
         suspendCancellableCoroutine { continuation ->
             browserStoreMedia(cacheName, sourceUrl, config.maxSizeBytes.toDouble(), config.maxTrackBytes.toDouble()) {
                 if (continuation.isActive) continuation.resume(Unit)
@@ -29,7 +35,7 @@ internal class BrowserKMMediaCache(private val config: KMCacheConfig) : KMMediaC
     }
 
     override suspend fun invalidate(sourceUrl: String, headers: Map<String, String>) {
-        if (headers.isNotEmpty()) return
+        if (closed || headers.isNotEmpty()) return
         suspendCancellableCoroutine { continuation ->
             browserInvalidateMedia(cacheName, sourceUrl) {
                 if (continuation.isActive) continuation.resume(Unit)
@@ -38,6 +44,8 @@ internal class BrowserKMMediaCache(private val config: KMCacheConfig) : KMMediaC
     }
 
     override fun close() {
+        if (closed) return
+        closed = true
         objectUrls.forEach(::browserReleaseMedia)
         objectUrls.clear()
     }

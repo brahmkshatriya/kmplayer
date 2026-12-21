@@ -13,6 +13,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -30,6 +31,8 @@ internal class JvmNativeKMPlayerBackend private constructor(
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val closed = AtomicBoolean(false)
     private var handle: Pointer? = null
+    private var audioHandle: Pointer? = null
+    private val rawServers = mutableListOf<JvmRawStreamServer>()
     private val mutableState = MutableStateFlow(KMPlayerState())
     private val mutableEvents = MutableSharedFlow<KMPlayerEvent>(extraBufferCapacity = 16)
     private val mutableFrames = MutableStateFlow<KMVideoFrame?>(null)
@@ -44,15 +47,25 @@ internal class JvmNativeKMPlayerBackend private constructor(
     private var frameWidth = 0
     private var frameHeight = 0
     private var sourceLoaded = false
+    private var videoSourceLoaded = false
+    private var audioBuffering = false
+    private var videoBuffering = false
+    private var currentResolvedUri: String? = null
     private var currentHeaders: Map<String, String> = emptyMap()
+    private var currentVideoUri: String? = null
+    private var currentVideoHeaders: Map<String, String> = emptyMap()
     private var pendingRestore: Duration? = null
     private var pendingSeek: Pair<Long, Long>? = null
     private var nextProgressNanos = 0L
     private var nextAudioNanos = 0L
+    private var nextSyncNanos = 0L
     private val errorBytes = ByteArray(2048)
     private val errorSize = JvmSizeT(errorBytes.size.toLong())
     private val pcm = FloatArray(8192)
     private val sampleRate = IntByReference()
+
+    private val isMergedMode: Boolean get() = audioHandle != null
+    private val masterHandle: Pointer? get() = audioHandle ?: handle
 
     internal val nativeHandle: Long?
         get() = if (closed.get()) null else runCatching {
@@ -60,39 +73,100 @@ internal class JvmNativeKMPlayerBackend private constructor(
         }.getOrNull()
 
     private fun initialize(): KMResult<Unit> = action {
-        val created = newHandle() ?: return@action failure("native-player-create", nativeError())
+        val created = newHandle(audioOnly = !videoEnabled) ?: return@action failure("native-player-create", nativeError())
         handle = created
         val hls = bridge.player_has_hls(created) != 0
-        if (config.requireHls && !hls) return@action failure("hls-unavailable",
-            "This $kind installation does not report HLS playback support. Windows N editions may require the Media Feature Pack.")
-        capabilities = KMPlayerCapabilities(kind, video = config.audioOnly != true, hls = hls,
-            nativeVideoSurface = config.audioOnly != true)
+        if (config.requireHls && !hls) return@action failure(
+            "hls-unavailable",
+            "This $kind installation does not report HLS playback support. Windows N editions may require the Media Feature Pack.",
+        )
+        capabilities = KMPlayerCapabilities(
+            kind,
+            video = config.audioOnly != true,
+            hls = hls,
+            nativeVideoSurface = config.audioOnly != true,
+        )
         scope.launch {
             while (isActive && !closed.get()) {
                 try {
-                    handle?.let { player ->
-                        val now = System.nanoTime()
-                        if (now >= nextProgressNanos) {
-                            pollEvents(player)
-                            refreshProgress(player)
-                            nextProgressNanos = now + 100_000_000L
-                        }
-                        if (analyzer != null && now >= nextAudioNanos) {
-                            captureAudio(player)
-                            nextAudioNanos = now + 25_000_000L
-                        }
-                        if (videoEnabled && sourceLoaded) captureVideo(player)
-                    }
-                } catch (error: Exception) { reportError("native-playback", error.message ?: "Native playback failed") }
-                delay(if (videoEnabled && sourceLoaded) 16.milliseconds else if (analyzer != null) 25.milliseconds else 100.milliseconds)
+                    tickPollingLoop()
+                } catch (error: Exception) {
+                    reportError("native-playback", error.message ?: "Native playback failed")
+                }
+                val videoActive = videoEnabled && (if (isMergedMode) videoSourceLoaded else sourceLoaded)
+                delay(if (videoActive) 16.milliseconds else if (analyzer != null) 25.milliseconds else 100.milliseconds)
             }
         }
         KMResult.Success(Unit)
     }
 
-    private fun newHandle(): Pointer? {
+    private fun tickPollingLoop() {
+        val now = System.nanoTime()
+        val mergedAudio = audioHandle
+        if (mergedAudio != null) {
+            tickMergedLoop(mergedAudio, now)
+        } else {
+            handle?.let { tickSingleLoop(it, now) }
+        }
+    }
+
+    private fun tickMergedLoop(mergedAudio: Pointer, now: Long) {
+        val video = handle
+        if (now >= nextProgressNanos) {
+            pollMergedAudioEvents(mergedAudio)
+            if (video != null && videoEnabled) pollMergedVideoEvents(video, mergedAudio)
+            refreshMergedProgress(mergedAudio, video)
+            if (video != null && videoEnabled && sourceLoaded && videoSourceLoaded &&
+                mutableState.value.playWhenReady && now >= nextSyncNanos
+            ) {
+                syncMergedVideo(mergedAudio, video)
+                nextSyncNanos = now + 500_000_000L
+            }
+            nextProgressNanos = now + 100_000_000L
+        }
+        if (analyzer != null && now >= nextAudioNanos) {
+            captureAudio(mergedAudio)
+            nextAudioNanos = now + 25_000_000L
+        }
+        if (videoEnabled && video != null && videoSourceLoaded) captureVideo(video)
+    }
+
+    private fun tickSingleLoop(player: Pointer, now: Long) {
+        if (now >= nextProgressNanos) {
+            pollEvents(player)
+            refreshProgress(player)
+            nextProgressNanos = now + 100_000_000L
+        }
+        if (analyzer != null && now >= nextAudioNanos) {
+            captureAudio(player)
+            nextAudioNanos = now + 25_000_000L
+        }
+        if (videoEnabled && sourceLoaded) captureVideo(player)
+    }
+
+    private fun newHandle(audioOnly: Boolean): Pointer? {
         errorBytes.fill(0)
-        return bridge.player_create(if (videoEnabled) 0 else 1, errorBytes, errorSize)
+        return bridge.player_create(if (audioOnly) 1 else 0, errorBytes, errorSize)
+    }
+
+    private fun resolveSource(
+        source: KMMediaSource,
+        createdServers: MutableList<JvmRawStreamServer>,
+    ): KMResult<Pair<String, Map<String, String>>> {
+        val raw = source.rawStream
+        if (raw != null) {
+            return try {
+                val server = JvmRawStreamServer(raw, source.mimeType)
+                createdServers += server
+                KMResult.Success(server.url to emptyMap())
+            } catch (error: Exception) {
+                failure("native-raw-server", "Could not start local raw stream server: ${error.message}")
+            }
+        }
+        val uri = runCatching {
+            URI(source.uri).let { if (it.scheme == null) File(source.uri).toURI().toString() else it.toString() }
+        }.getOrElse { return failure("invalid-uri", "Invalid media URI: ${it.message}") }
+        return KMResult.Success(uri to source.headers.toMap())
     }
 
     override suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> {
@@ -101,37 +175,148 @@ internal class JvmNativeKMPlayerBackend private constructor(
     }
 
     private fun loadSource(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> = action {
-        val uri = runCatching { URI(source.uri).let { if (it.scheme == null) File(source.uri).toURI().toString() else it.toString() } }
-            .getOrElse { return@action failure("invalid-uri", "Invalid media URI: ${it.message}") }
+        val newServers = mutableListOf<JvmRawStreamServer>()
+        val previous = mutableState.value
+
+        if (source.isMerged) {
+            val audioResolved = when (val res = resolveSource(requireNotNull(source.mergedAudio), newServers)) {
+                is KMResult.Success -> res.value
+                is KMResult.Failure -> {
+                    newServers.forEach(JvmRawStreamServer::close)
+                    return@action res
+                }
+            }
+            val videoResolved = when (val res = resolveSource(requireNotNull(source.mergedVideo), newServers)) {
+                is KMResult.Success -> res.value
+                is KMResult.Failure -> {
+                    newServers.forEach(JvmRawStreamServer::close)
+                    return@action res
+                }
+            }
+            val nextAudio = newHandle(audioOnly = true)
+            if (nextAudio == null) {
+                newServers.forEach(JvmRawStreamServer::close)
+                return@action failure("native-player-create", nativeError())
+            }
+            val configured = configure(nextAudio, previous)
+            if (configured is KMResult.Failure || loadBridge(nextAudio, audioResolved.first, audioResolved.second) == 0) {
+                bridge.player_destroy(nextAudio)
+                newServers.forEach(JvmRawStreamServer::close)
+                return@action (configured as? KMResult.Failure) ?: failure("native-load", "$kind rejected the merged audio source")
+            }
+
+            val nextVideo = newHandle(audioOnly = !videoEnabled)
+            if (nextVideo == null) {
+                bridge.player_destroy(nextAudio)
+                newServers.forEach(JvmRawStreamServer::close)
+                return@action failure("native-player-create", nativeError())
+            }
+            bridge.player_set_muted(nextVideo, 1)
+            bridge.player_set_volume(nextVideo, 0.0)
+            if (videoEnabled && loadBridge(nextVideo, videoResolved.first, videoResolved.second) == 0) {
+                bridge.player_destroy(nextVideo)
+                bridge.player_destroy(nextAudio)
+                newServers.forEach(JvmRawStreamServer::close)
+                return@action failure("native-load", "$kind rejected the merged video source")
+            }
+
+            val oldHandle = handle
+            val oldAudio = audioHandle
+            handle = nextVideo
+            audioHandle = nextAudio
+            oldHandle?.let(bridge::player_destroy)
+            oldAudio?.let(bridge::player_destroy)
+            replaceRawServers(newServers)
+
+            currentResolvedUri = audioResolved.first
+            currentHeaders = audioResolved.second
+            currentVideoUri = videoResolved.first
+            currentVideoHeaders = videoResolved.second
+            analyzer?.reset()
+            sourceLoaded = false
+            videoSourceLoaded = !videoEnabled
+            audioBuffering = true
+            videoBuffering = videoEnabled
+            pendingRestore = null
+            pendingSeek = null
+            mutableFrames.value = null
+            mutableState.value = KMPlayerState(
+                mediaStatus = KMMediaStatus.Opening,
+                uri = source.uri,
+                playWhenReady = playWhenReady,
+                isBuffering = true,
+                volume = previous.volume,
+                muted = previous.muted,
+                speed = previous.speed,
+            )
+            nextProgressNanos = 0
+            nextSyncNanos = 0
+            return@action KMResult.Success(Unit)
+        }
+
+        val resolved = when (val res = resolveSource(source, newServers)) {
+            is KMResult.Success -> res.value
+            is KMResult.Failure -> {
+                newServers.forEach(JvmRawStreamServer::close)
+                return@action res
+            }
+        }
         // A fresh engine gives every source its own callback queue. Late completion/error
         // notifications from the old source cannot be attributed to the new source.
-        val next = newHandle() ?: return@action failure("native-player-create", nativeError())
-        val previous = mutableState.value
-        val headers = source.headers.toMap()
+        val next = newHandle(audioOnly = !videoEnabled)
+        if (next == null) {
+            newServers.forEach(JvmRawStreamServer::close)
+            return@action failure("native-player-create", nativeError())
+        }
         val configured = configure(next, previous)
-        if (configured is KMResult.Failure || loadBridge(next, uri, headers) == 0) {
+        if (configured is KMResult.Failure || loadBridge(next, resolved.first, resolved.second) == 0) {
             bridge.player_destroy(next)
+            newServers.forEach(JvmRawStreamServer::close)
             return@action (configured as? KMResult.Failure) ?: failure("native-load", "$kind rejected the media source")
         }
         val old = handle
+        val oldAudio = audioHandle
         handle = next
+        audioHandle = null
         old?.let(bridge::player_destroy)
-        currentHeaders = headers
+        oldAudio?.let(bridge::player_destroy)
+        replaceRawServers(newServers)
+
+        currentResolvedUri = resolved.first
+        currentHeaders = resolved.second
+        currentVideoUri = null
+        currentVideoHeaders = emptyMap()
         analyzer?.reset()
         sourceLoaded = false
+        videoSourceLoaded = false
+        audioBuffering = true
+        videoBuffering = false
         pendingRestore = null
         pendingSeek = null
         mutableFrames.value = null
-        mutableState.value = KMPlayerState(mediaStatus = KMMediaStatus.Opening, uri = source.uri,
-            playWhenReady = playWhenReady, isBuffering = true,
-            volume = previous.volume, muted = previous.muted, speed = previous.speed)
+        mutableState.value = KMPlayerState(
+            mediaStatus = KMMediaStatus.Opening,
+            uri = source.uri,
+            playWhenReady = playWhenReady,
+            isBuffering = true,
+            volume = previous.volume,
+            muted = previous.muted,
+            speed = previous.speed,
+        )
         nextProgressNanos = 0
         KMResult.Success(Unit)
     }
 
+    private fun replaceRawServers(next: List<JvmRawStreamServer>) {
+        rawServers.forEach(JvmRawStreamServer::close)
+        rawServers.clear()
+        rawServers.addAll(next)
+    }
+
     private fun configure(player: Pointer, state: KMPlayerState): KMResult<Unit> {
         if (bridge.player_set_volume(player, state.volume / 100.0) == 0 ||
-            bridge.player_set_muted(player, if (state.muted) 1 else 0) == 0) {
+            bridge.player_set_muted(player, if (state.muted) 1 else 0) == 0
+        ) {
             return failure("native-settings", "$kind rejected the volume or mute setting")
         }
         if (analyzer != null && bridge.player_set_audio_analysis(player, 1) == 0) {
@@ -141,37 +326,59 @@ internal class JvmNativeKMPlayerBackend private constructor(
     }
 
     override fun play(): KMResult<Unit> = action {
-        val player = handle ?: return@action released()
+        val player = masterHandle ?: return@action released()
         val state = mutableState.value
         if (state.uri == null) return@action failure("no-source", "Load a media source before playing")
         if (state.mediaStatus == KMMediaStatus.Ended) {
             if (bridge.player_seek_ms(player, 0) == 0) return@action failure("native-seek", "$kind rejected the seek")
+            if (isMergedMode && videoEnabled && videoSourceLoaded) handle?.let { bridge.player_seek_ms(it, 0) }
         }
         if (state.mediaStatus == KMMediaStatus.Opening) {
             mutableState.update { it.copy(playWhenReady = true) }
             return@action KMResult.Success(Unit)
         }
         val result = result(bridge.player_play(player), "play")
-        if (result is KMResult.Success) mutableState.update { it.copy(playWhenReady = true,
-            mediaStatus = KMMediaStatus.Ready, isBuffering = false) }
+        if (result is KMResult.Success) {
+            if (isMergedMode && videoEnabled && videoSourceLoaded) {
+                handle?.let { video ->
+                    bridge.player_seek_ms(video, bridge.player_position_ms(player).coerceAtLeast(0L))
+                    bridge.player_play(video)
+                }
+            }
+            mutableState.update { it.copy(playWhenReady = true, mediaStatus = KMMediaStatus.Ready, isBuffering = false) }
+        }
         result
     }
 
     override fun pause(): KMResult<Unit> = action {
-        val result = result(bridge.player_pause(handle!!), "pause")
-        if (result is KMResult.Success) mutableState.update { it.copy(playWhenReady = false, isBuffering = false) }
+        val player = masterHandle ?: return@action released()
+        val result = result(bridge.player_pause(player), "pause")
+        if (result is KMResult.Success) {
+            if (isMergedMode) handle?.let(bridge::player_pause)
+            mutableState.update { it.copy(playWhenReady = false, isBuffering = false) }
+        }
         result
     }
 
     override fun stop(): KMResult<Unit> = action {
-        val result = result(if (sourceLoaded) bridge.player_stop(handle!!) else bridge.player_pause(handle!!), "stop")
+        val player = masterHandle ?: return@action released()
+        val result = result(if (sourceLoaded) bridge.player_stop(player) else bridge.player_pause(player), "stop")
         if (result is KMResult.Success) {
+            if (isMergedMode) {
+                handle?.let { if (videoSourceLoaded) bridge.player_stop(it) else bridge.player_pause(it) }
+            }
             analyzer?.reset()
             pendingSeek = null
             pendingRestore = if (sourceLoaded) null else Duration.ZERO
             mutableFrames.value = null
-            mutableState.update { it.copy(mediaStatus = KMMediaStatus.Idle, position = Duration.ZERO,
-                playWhenReady = false, isBuffering = false) }
+            mutableState.update {
+                it.copy(
+                    mediaStatus = KMMediaStatus.Idle,
+                    position = Duration.ZERO,
+                    playWhenReady = false,
+                    isBuffering = false,
+                )
+            }
         }
         result
     }
@@ -188,8 +395,12 @@ internal class JvmNativeKMPlayerBackend private constructor(
     }
 
     private fun seek(target: Long): KMResult<Unit> {
-        val result = result(bridge.player_seek_ms(handle!!, target), "seek")
+        val player = masterHandle ?: return released()
+        val result = result(bridge.player_seek_ms(player, target), "seek")
         if (result is KMResult.Success) {
+            if (isMergedMode && videoEnabled && videoSourceLoaded) {
+                handle?.let { bridge.player_seek_ms(it, target) }
+            }
             analyzer?.reset()
             pendingSeek = target to System.nanoTime()
             mutableState.update { it.copy(position = target.milliseconds) }
@@ -198,30 +409,68 @@ internal class JvmNativeKMPlayerBackend private constructor(
     }
 
     override fun setVolume(volume: Double): KMResult<Unit> = action {
-        if (!volume.isFinite() || volume !in 0.0..KMPlayerMaxVolume) {
-            return@action failure("invalid-volume", "volume must be between 0 and ${KMPlayerMaxVolume.toInt()}")
+        if (!volume.isFinite() || volume !in 0.0..KM_PLAYER_MAX_VOLUME) {
+            return@action failure("invalid-volume", "volume must be between 0 and ${KM_PLAYER_MAX_VOLUME.toInt()}")
         }
-        val result = result(bridge.player_set_volume(handle!!, volume / 100.0), "volume")
+        val player = masterHandle ?: return@action released()
+        val result = result(bridge.player_set_volume(player, volume / 100.0), "volume")
         if (result is KMResult.Success) mutableState.update { it.copy(volume = volume) }
         result
     }
 
     override fun setMuted(muted: Boolean): KMResult<Unit> = action {
-        val result = result(bridge.player_set_muted(handle!!, if (muted) 1 else 0), "mute")
+        val player = masterHandle ?: return@action released()
+        val result = result(bridge.player_set_muted(player, if (muted) 1 else 0), "mute")
         if (result is KMResult.Success) mutableState.update { it.copy(muted = muted) }
         result
     }
 
     override fun setSpeed(speed: Double): KMResult<Unit> = action {
         if (!speed.isFinite() || speed <= 0) return@action failure("invalid-speed", "speed must be a positive finite value")
-        val result = if (sourceLoaded) result(bridge.player_set_speed(handle!!, speed), "speed") else KMResult.Success(Unit)
-        if (result is KMResult.Success) mutableState.update { it.copy(speed = speed) }
+        val player = masterHandle ?: return@action released()
+        val result = if (sourceLoaded) result(bridge.player_set_speed(player, speed), "speed") else KMResult.Success(Unit)
+        if (result is KMResult.Success) {
+            if (isMergedMode && videoEnabled && videoSourceLoaded) {
+                handle?.let { bridge.player_set_speed(it, speed) }
+            }
+            mutableState.update { it.copy(speed = speed) }
+        }
         result
     }
 
     override fun setVideoEnabled(enabled: Boolean): KMResult<Unit> = action {
         if (enabled && config.audioOnly == true) return@action failure("video-disabled", "Video is disabled for this player")
         if (enabled == videoEnabled) return@action KMResult.Success(Unit)
+
+        if (isMergedMode) {
+            videoEnabled = enabled
+            val nextVideo = newHandle(audioOnly = !enabled)
+            if (nextVideo == null) {
+                videoEnabled = !enabled
+                return@action failure("native-video-mode", nativeError())
+            }
+            bridge.player_set_muted(nextVideo, 1)
+            bridge.player_set_volume(nextVideo, 0.0)
+            val videoUri = currentVideoUri
+            if (enabled && videoUri != null && loadBridge(nextVideo, videoUri, currentVideoHeaders) == 0) {
+                bridge.player_destroy(nextVideo)
+                videoEnabled = !enabled
+                return@action failure("native-video-mode", "Could not restore merged video stream")
+            }
+            val oldVideo = handle
+            handle = nextVideo
+            oldVideo?.let(bridge::player_destroy)
+            videoSourceLoaded = !enabled
+            videoBuffering = enabled && videoUri != null
+            if (!enabled) {
+                mutableFrames.value = null
+                mutableState.update { it.copy(videoWidth = null, videoHeight = null, isBuffering = audioBuffering) }
+            }
+            nextProgressNanos = 0
+            nextSyncNanos = 0
+            return@action KMResult.Success(Unit)
+        }
+
         if (bridge is JvmAvPlayerBridge) {
             val result = result(bridge.player_set_video_enabled(handle!!, if (enabled) 1 else 0), "video-mode")
             if (result is KMResult.Success) {
@@ -236,14 +485,18 @@ internal class JvmNativeKMPlayerBackend private constructor(
         }
         val snapshot = mutableState.value
         videoEnabled = enabled
-        val next = newHandle()
-        if (next == null) { videoEnabled = !enabled; return@action failure("native-video-mode", nativeError()) }
+        val next = newHandle(audioOnly = !enabled)
+        if (next == null) {
+            videoEnabled = !enabled
+            return@action failure("native-video-mode", nativeError())
+        }
         val settings = configure(next, snapshot)
-        val uri = snapshot.uri
+        val uri = currentResolvedUri
         if (settings is KMResult.Failure || (uri != null && loadBridge(next, uri, currentHeaders) == 0)) {
             bridge.player_destroy(next)
             videoEnabled = !enabled
-            return@action (settings as? KMResult.Failure) ?: failure("native-video-mode", "Could not restore the source after changing video mode")
+            return@action (settings as? KMResult.Failure)
+                ?: failure("native-video-mode", "Could not restore the source after changing video mode")
         }
         val old = handle
         handle = next
@@ -258,16 +511,162 @@ internal class JvmNativeKMPlayerBackend private constructor(
 
     override fun createAudioAnalyzer(config: KMAudioAnalyzerConfig): KMResult<KMAudioAnalyzer> = action {
         if (analyzer != null) return@action failure("audio-analyzer-active", "Close the existing analyzer first")
-        if (bridge.player_set_audio_analysis(handle!!, 1) == 0) return@action failure("audio-analysis-unavailable",
-            "Decoded audio analysis is unavailable on this $kind player")
+        val player = masterHandle ?: return@action released()
+        if (bridge.player_set_audio_analysis(player, 1) == 0) {
+            return@action failure("audio-analysis-unavailable", "Decoded audio analysis is unavailable on this $kind player")
+        }
         val created = KMPcmSpectrumAnalyzer(config, matchGStreamer = true) {
-            if (!closed.get()) execute {
-                handle?.let { bridge.player_set_audio_analysis(it, 0) }
-                analyzer = null
-            }
+            disableAudioAnalysis()
         }
         analyzer = created
         KMResult.Success(created)
+    }
+
+    private fun disableAudioAnalysis() {
+        if (closed.get()) return
+        try {
+            execute {
+                if (!closed.get()) {
+                    masterHandle?.let { bridge.player_set_audio_analysis(it, 0) }
+                    analyzer = null
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
+    private fun pollMergedAudioEvents(audio: Pointer) {
+        repeat(16) {
+            errorBytes.fill(0)
+            when (bridge.player_poll_event(audio, errorBytes, errorSize)) {
+                0 -> return
+                1 -> handleMergedAudioReady(audio)
+                2 -> {
+                    if (mutableState.value.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) return@repeat
+                    handle?.let(bridge::player_pause)
+                    refreshMergedProgress(audio, handle)
+                    mutableState.update { it.copy(mediaStatus = KMMediaStatus.Ended, playWhenReady = false, isBuffering = false) }
+                    mutableEvents.tryEmit(KMPlayerEvent.MediaEnded)
+                }
+                3 -> reportError("native-playback", nativeError())
+                4 -> {
+                    audioBuffering = true
+                    handle?.let(bridge::player_pause)
+                    mutableState.update { it.copy(isBuffering = true) }
+                }
+                5 -> {
+                    audioBuffering = false
+                    if (mutableState.value.playWhenReady && videoEnabled && videoSourceLoaded) {
+                        handle?.let(bridge::player_play)
+                    }
+                    mutableState.update { it.copy(isBuffering = videoEnabled && videoBuffering) }
+                }
+            }
+        }
+    }
+
+    private fun handleMergedAudioReady(audio: Pointer) {
+        val saved = mutableState.value
+        val firstLoad = !sourceLoaded
+        sourceLoaded = true
+        audioBuffering = false
+        if (bridge.player_set_speed(audio, saved.speed) == 0) {
+            reportError("native-speed", "$kind rejected the playback rate")
+            return
+        }
+        val restore = pendingRestore
+        if (restore != null) {
+            val seek = seek(restore.inWholeMilliseconds)
+            pendingRestore = null
+            if (seek is KMResult.Failure) {
+                reportError(seek.error.code, seek.error.message)
+                return
+            }
+        }
+        if (saved.mediaStatus == KMMediaStatus.Idle) return
+        if (saved.playWhenReady) {
+            if (bridge.player_play(audio) == 0) reportError("native-play", "$kind could not start playback")
+            if (videoEnabled && videoSourceLoaded) {
+                handle?.let { video ->
+                    bridge.player_seek_ms(video, bridge.player_position_ms(audio).coerceAtLeast(0L))
+                    bridge.player_play(video)
+                }
+            }
+        }
+        if (mutableState.value.mediaStatus != KMMediaStatus.Error) {
+            mutableState.update {
+                it.copy(mediaStatus = KMMediaStatus.Ready, isBuffering = videoEnabled && videoBuffering, error = null)
+            }
+            if (firstLoad) mutableEvents.tryEmit(KMPlayerEvent.MediaLoaded)
+        }
+    }
+
+    private fun pollMergedVideoEvents(video: Pointer, audio: Pointer) {
+        repeat(16) {
+            errorBytes.fill(0)
+            when (bridge.player_poll_event(video, errorBytes, errorSize)) {
+                0 -> return
+                1 -> {
+                    videoSourceLoaded = true
+                    videoBuffering = false
+                    bridge.player_set_muted(video, 1)
+                    bridge.player_set_volume(video, 0.0)
+                    bridge.player_set_speed(video, mutableState.value.speed)
+                    val targetMs = if (sourceLoaded) bridge.player_position_ms(audio).coerceAtLeast(0L) else 0L
+                    if (targetMs > 0L) bridge.player_seek_ms(video, targetMs)
+                    if (mutableState.value.playWhenReady && sourceLoaded && !audioBuffering) {
+                        bridge.player_play(video)
+                    } else {
+                        bridge.player_pause(video)
+                    }
+                    mutableState.update { it.copy(isBuffering = audioBuffering) }
+                }
+                2 -> {
+                    videoBuffering = false
+                }
+                3 -> reportError("native-playback", nativeError())
+                4 -> {
+                    videoBuffering = true
+                    mutableState.update { it.copy(isBuffering = true) }
+                }
+                5 -> {
+                    videoBuffering = false
+                    mutableState.update { it.copy(isBuffering = audioBuffering) }
+                }
+            }
+        }
+    }
+
+    private fun syncMergedVideo(audio: Pointer, video: Pointer) {
+        val audioPos = bridge.player_position_ms(audio)
+        val videoPos = bridge.player_position_ms(video)
+        if (audioPos >= 0L && videoPos >= 0L && abs(videoPos - audioPos) > 200L) {
+            val videoDur = bridge.player_duration_ms(video)
+            val clamped = if (videoDur > 0L) audioPos.coerceIn(0L, videoDur) else audioPos
+            bridge.player_seek_ms(video, clamped)
+        }
+    }
+
+    private fun refreshMergedProgress(audio: Pointer, video: Pointer?) {
+        if (mutableState.value.mediaStatus !in setOf(KMMediaStatus.Ready, KMMediaStatus.Opening)) return
+        val position = bridge.player_position_ms(audio).coerceAtLeast(0)
+        val pending = pendingSeek
+        val seeking = pending != null && abs(position - pending.first) > 500 && System.nanoTime() - pending.second < 5_000_000_000L
+        if (!seeking) pendingSeek = null
+        val audioDur = bridge.player_duration_ms(audio).takeIf { it > 0 }
+        val videoDur = video?.takeIf { videoEnabled && videoSourceLoaded }?.let { bridge.player_duration_ms(it).takeIf { d -> d > 0 } }
+        val duration = listOfNotNull(audioDur, videoDur).maxOrNull()
+        mutableState.update {
+            it.copy(
+                position = if (seeking || pendingRestore != null) it.position else position.milliseconds,
+                duration = duration?.milliseconds,
+                bufferedPosition = bridge.player_buffered_end_ms(audio).takeIf { value -> value >= 0 }?.milliseconds,
+                seekable = bridge.player_is_seekable(audio) != 0,
+                isLive = sourceLoaded && bridge.player_is_live(audio) != 0,
+                videoWidth = if (videoEnabled && video != null) bridge.player_video_width(video).takeIf { value -> value > 0 } else null,
+                videoHeight = if (videoEnabled && video != null) bridge.player_video_height(video).takeIf { value -> value > 0 } else null,
+            )
+        }
     }
 
     private fun pollEvents(player: Pointer) {
@@ -275,29 +674,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
             errorBytes.fill(0)
             when (bridge.player_poll_event(player, errorBytes, errorSize)) {
                 0 -> return
-                1 -> {
-                    val saved = mutableState.value
-                    val firstLoad = !sourceLoaded
-                    sourceLoaded = true
-                    if (bridge.player_set_speed(player, saved.speed) == 0) {
-                        reportError("native-speed", "$kind rejected the playback rate")
-                        return@repeat
-                    }
-                    pendingRestore?.let {
-                        val seek = seek(it.inWholeMilliseconds)
-                        pendingRestore = null
-                        if (seek is KMResult.Failure) {
-                            reportError(seek.error.code, seek.error.message)
-                            return@repeat
-                        }
-                    }
-                    if (saved.mediaStatus == KMMediaStatus.Idle) return@repeat
-                    if (saved.playWhenReady && bridge.player_play(player) == 0) reportError("native-play", "$kind could not start playback")
-                    if (mutableState.value.mediaStatus != KMMediaStatus.Error) {
-                        mutableState.update { it.copy(mediaStatus = KMMediaStatus.Ready, isBuffering = false, error = null) }
-                        if (firstLoad) mutableEvents.tryEmit(KMPlayerEvent.MediaLoaded)
-                    }
-                }
+                1 -> handleSingleReady(player)
                 2 -> {
                     if (mutableState.value.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) return@repeat
                     refreshProgress(player)
@@ -311,21 +688,48 @@ internal class JvmNativeKMPlayerBackend private constructor(
         }
     }
 
+    private fun handleSingleReady(player: Pointer) {
+        val saved = mutableState.value
+        val firstLoad = !sourceLoaded
+        sourceLoaded = true
+        if (bridge.player_set_speed(player, saved.speed) == 0) {
+            reportError("native-speed", "$kind rejected the playback rate")
+            return
+        }
+        val restore = pendingRestore
+        if (restore != null) {
+            val seek = seek(restore.inWholeMilliseconds)
+            pendingRestore = null
+            if (seek is KMResult.Failure) {
+                reportError(seek.error.code, seek.error.message)
+                return
+            }
+        }
+        if (saved.mediaStatus == KMMediaStatus.Idle) return
+        if (saved.playWhenReady && bridge.player_play(player) == 0) reportError("native-play", "$kind could not start playback")
+        if (mutableState.value.mediaStatus != KMMediaStatus.Error) {
+            mutableState.update { it.copy(mediaStatus = KMMediaStatus.Ready, isBuffering = false, error = null) }
+            if (firstLoad) mutableEvents.tryEmit(KMPlayerEvent.MediaLoaded)
+        }
+    }
+
     private fun refreshProgress(player: Pointer) {
         if (mutableState.value.mediaStatus !in setOf(KMMediaStatus.Ready, KMMediaStatus.Opening)) return
         val position = bridge.player_position_ms(player).coerceAtLeast(0)
         val pending = pendingSeek
-        val seeking = pending != null && kotlin.math.abs(position - pending.first) > 500 && System.nanoTime() - pending.second < 5_000_000_000L
+        val seeking = pending != null && abs(position - pending.first) > 500 && System.nanoTime() - pending.second < 5_000_000_000L
         if (!seeking) pendingSeek = null
-        mutableState.update { it.copy(
-            position = if (seeking || pendingRestore != null) it.position else position.milliseconds,
-            duration = bridge.player_duration_ms(player).takeIf { value -> value > 0 }?.milliseconds,
-            bufferedPosition = bridge.player_buffered_end_ms(player).takeIf { value -> value >= 0 }?.milliseconds,
-            seekable = bridge.player_is_seekable(player) != 0,
-            isLive = sourceLoaded && bridge.player_is_live(player) != 0,
-            videoWidth = if (videoEnabled) bridge.player_video_width(player).takeIf { value -> value > 0 } else null,
-            videoHeight = if (videoEnabled) bridge.player_video_height(player).takeIf { value -> value > 0 } else null,
-        ) }
+        mutableState.update {
+            it.copy(
+                position = if (seeking || pendingRestore != null) it.position else position.milliseconds,
+                duration = bridge.player_duration_ms(player).takeIf { value -> value > 0 }?.milliseconds,
+                bufferedPosition = bridge.player_buffered_end_ms(player).takeIf { value -> value >= 0 }?.milliseconds,
+                seekable = bridge.player_is_seekable(player) != 0,
+                isLive = sourceLoaded && bridge.player_is_live(player) != 0,
+                videoWidth = if (videoEnabled) bridge.player_video_width(player).takeIf { value -> value > 0 } else null,
+                videoHeight = if (videoEnabled) bridge.player_video_height(player).takeIf { value -> value > 0 } else null,
+            )
+        }
     }
 
     private fun captureAudio(player: Pointer) {
@@ -364,7 +768,9 @@ internal class JvmNativeKMPlayerBackend private constructor(
         dispatcher.use {
             execute {
                 analyzer?.close(); analyzer = null
+                audioHandle?.let(bridge::player_destroy); audioHandle = null
                 handle?.let(bridge::player_destroy); handle = null
+                replaceRawServers(emptyList())
                 frameMemory?.close(); frameMemory = null
                 mutableFrames.value = null
                 mutableState.update { it.copy(mediaStatus = KMMediaStatus.Released, playWhenReady = false, isBuffering = false) }
@@ -374,15 +780,22 @@ internal class JvmNativeKMPlayerBackend private constructor(
 
     private fun <T> execute(block: () -> T): T {
         if (Thread.currentThread() === ownerThread) return block()
-        try { return executor.submit(Callable(block)).get() }
-        catch (error: ExecutionException) { throw error.cause ?: error }
+        try {
+            return executor.submit(Callable(block)).get()
+        } catch (error: ExecutionException) {
+            throw error.cause ?: error
+        }
     }
 
     private fun <T> action(block: () -> KMResult<T>): KMResult<T> {
         if (closed.get()) return released()
-        return try { execute { if (closed.get()) released() else block() } }
-        catch (error: RejectedExecutionException) { released() }
-        catch (error: Exception) { failure("native-player", error.message ?: "$kind operation failed") }
+        return try {
+            execute { if (closed.get()) released() else block() }
+        } catch (error: RejectedExecutionException) {
+            released()
+        } catch (error: Exception) {
+            failure("native-player", error.message ?: "$kind operation failed")
+        }
     }
 
     private fun loadBridge(player: Pointer, uri: String, headers: Map<String, String>): Int {
@@ -393,8 +806,11 @@ internal class JvmNativeKMPlayerBackend private constructor(
         return bridge.player_load_with_headers(player, uri, names, values, entries.size, 0)
     }
 
-    private fun nativeError(): String = errorBytes.takeWhile { it != 0.toByte() }.toByteArray().toString(Charsets.UTF_8).ifBlank { "$kind operation failed" }
-    private fun result(value: Int, operation: String): KMResult<Unit> = if (value != 0) KMResult.Success(Unit) else failure("native-$operation", "$kind rejected $operation")
+    private fun nativeError(): String =
+        errorBytes.takeWhile { it != 0.toByte() }.toByteArray().toString(Charsets.UTF_8).ifBlank { "$kind operation failed" }
+
+    private fun result(value: Int, operation: String): KMResult<Unit> =
+        if (value != 0) KMResult.Success(Unit) else failure("native-$operation", "$kind rejected $operation")
 
     companion object {
         internal fun create(config: KMPlayerConfig, kind: KMBackendKind): KMResult<KMPlayerBackend> {
@@ -404,7 +820,10 @@ internal class JvmNativeKMPlayerBackend private constructor(
                 backend = JvmNativeKMPlayerBackend(config, bridge, kind)
                 when (val initialized = backend.initialize()) {
                     is KMResult.Success -> KMResult.Success(backend)
-                    is KMResult.Failure -> { backend.close(); initialized }
+                    is KMResult.Failure -> {
+                        backend.close()
+                        initialized
+                    }
                 }
             } catch (error: LinkageError) {
                 backend?.close()

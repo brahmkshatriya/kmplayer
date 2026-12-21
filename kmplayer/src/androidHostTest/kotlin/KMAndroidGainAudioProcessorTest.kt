@@ -13,6 +13,7 @@ import kotlinx.coroutines.withTimeout
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.sin
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -180,7 +181,7 @@ class KMAndroidGainAudioProcessorTest {
 
             var boostedPeak = 0
             while (boostedOut.hasRemaining()) {
-                val absSample = kotlin.math.abs(boostedOut.short.toInt())
+                val absSample = abs(boostedOut.short.toInt())
                 if (absSample > boostedPeak) boostedPeak = absSample
             }
             assertTrue(boostedPeak > 23_000, "Expected 1.5x boosted PCM peak > 23000, was $boostedPeak")

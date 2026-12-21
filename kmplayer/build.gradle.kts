@@ -1,5 +1,7 @@
 @file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
 
+import org.gradle.api.tasks.bundling.Jar
+import org.gradle.language.jvm.tasks.ProcessResources
 import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
 import java.util.Locale
 
@@ -9,8 +11,10 @@ plugins {
     id("com.vanniktech.maven.publish")
 }
 
-val (androidCompileSdk, androidCompileSdkMinor) =
+val androidSdkPlatformParts =
     providers.gradleProperty("androidSdkPlatformVersion").get().split('.').map(String::toInt)
+val androidCompileSdk = androidSdkPlatformParts[0]
+val androidCompileSdkMinor = androidSdkPlatformParts[1]
 val androidMinSdk = providers.gradleProperty("androidMinSdk").get().toInt()
 val coroutinesVersion = providers.gradleProperty("coroutinesVersion").get()
 val kotlinxBrowserVersion = providers.gradleProperty("kotlinxBrowserVersion").get()
@@ -141,6 +145,7 @@ private fun KotlinNativeTarget.configureMediaFoundationInterop() {
     )
 
     val compileBridge = project.tasks.register<Exec>("compileKMPlayerMediaFoundationBridge$suffix") {
+        description = "Compiles the Media Foundation native bridge object for $targetName."
         inputs.files(bridgeSources)
         outputs.file(objectFile)
         onlyIf("a compatible Windows C++ compiler is configured for $targetName") { compilerAvailable }
@@ -173,6 +178,7 @@ private fun KotlinNativeTarget.configureMediaFoundationInterop() {
     }
 
     val archiveBridge = project.tasks.register<Exec>("archiveKMPlayerMediaFoundationBridge$suffix") {
+        description = "Archives the Media Foundation native bridge static library for $targetName."
         dependsOn(compileBridge)
         inputs.file(objectFile)
         outputs.file(archiveFile)
@@ -233,6 +239,7 @@ private fun KotlinNativeTarget.configureAvAudioTapInterop(
     )
 
     val compileBridge = project.tasks.register<Exec>("compileKMPlayerAvAudioTap$suffix") {
+        description = "Compiles the AVFoundation audio tap bridge object for $targetName."
         inputs.files(bridgeSources)
         outputs.file(objectFile)
         onlyIf("an Apple Xcode toolchain is available for $targetName") { compilerAvailable }
@@ -263,6 +270,7 @@ private fun KotlinNativeTarget.configureAvAudioTapInterop(
     }
 
     val archiveBridge = project.tasks.register<Exec>("archiveKMPlayerAvAudioTap$suffix") {
+        description = "Archives the AVFoundation audio tap static library for $targetName."
         dependsOn(compileBridge)
         inputs.file(objectFile)
         outputs.file(archiveFile)
@@ -324,13 +332,16 @@ private fun KotlinNativeTarget.configureGStreamerInterop() {
     val hostOs = System.getProperty("os.name").lowercase()
     val hostArch = System.getProperty("os.arch").lowercase()
     val hostIsArm64 = hostArch == "aarch64" || hostArch == "arm64"
-    val defaultCompiler = when {
-        targetName == "linuxX64" && hostOs.contains("linux") && !hostIsArm64 -> listOf("cc")
-        targetName == "linuxArm64" && hostOs.contains("linux") && hostIsArm64 -> listOf("cc")
-        targetName == "linuxArm64" && hostOs.contains("linux") -> {
-            val toolchain = konanDependency("aarch64-unknown-linux-gnu-gcc-8.3.0-glibc-2.25-kernel-4.9-2")
-            val compiler = toolchain?.resolve("bin/aarch64-unknown-linux-gnu-gcc")
-            compiler?.takeIf(File::isFile)?.let { listOf(it.absolutePath) }
+    val defaultCompiler = when (targetName) {
+        "linuxX64" -> if (hostOs.contains("linux") && !hostIsArm64) listOf("cc") else null
+        "linuxArm64" -> when {
+            !hostOs.contains("linux") -> null
+            hostIsArm64 -> listOf("cc")
+            else -> {
+                val toolchain = konanDependency("aarch64-unknown-linux-gnu-gcc-8.3.0-glibc-2.25-kernel-4.9-2")
+                val compiler = toolchain?.resolve("bin/aarch64-unknown-linux-gnu-gcc")
+                compiler?.takeIf(File::isFile)?.let { listOf(it.absolutePath) }
+            }
         }
         else -> null
     }
@@ -340,6 +351,7 @@ private fun KotlinNativeTarget.configureGStreamerInterop() {
     val usesPrebuiltArchive = prebuiltArchive.isPresent
 
     val compileBridge = project.tasks.register<Exec>("compileKMPlayerGStreamerBridge$suffix") {
+        description = "Compiles the GStreamer native bridge object for $targetName."
         inputs.files(gstBridgeSources)
         inputs.property("compiler", configuredCompiler.orElse(defaultCompiler?.joinToString(" ") ?: "unavailable"))
         inputs.property("cflags", project.providers.environmentVariable("KMPLAYER_${stem}_CFLAGS").orElse(""))
@@ -383,6 +395,7 @@ private fun KotlinNativeTarget.configureGStreamerInterop() {
     }
 
     val archiveBridge = project.tasks.register<Exec>("archiveKMPlayerGStreamerBridge$suffix") {
+        description = "Archives the GStreamer native bridge static library for $targetName."
         dependsOn(compileBridge)
         inputs.file(objectFile)
         outputs.file(archiveFile)
@@ -403,6 +416,7 @@ private fun KotlinNativeTarget.configureGStreamerInterop() {
     }
 
     val stagePrebuiltBridge = project.tasks.register<Copy>("stagePrebuiltKMPlayerGStreamerBridge$suffix") {
+        description = "Stages the prebuilt GStreamer native bridge static library for $targetName."
         onlyIf("a prebuilt GStreamer bridge is configured for $targetName") { usesPrebuiltArchive }
         from(prebuiltArchive)
         into(outputDir)
@@ -522,4 +536,121 @@ kotlin {
     }
 }
 
-apply(from = "gradle/jvm-native.gradle.kts")
+// Package the system media bridges; Linux JVM uses the installed GStreamer runtime.
+val jvmBridgeHost = System.getProperty("os.name").lowercase()
+val jvmBridgeRoot = layout.buildDirectory.dir("generated/jvmNative/native")
+val jvmPrebuiltRoot = providers.environmentVariable("KMPLAYER_JVM_NATIVE_DIR")
+val jvmNativeIncludes = file("src/nativeInterop/cinterop/include")
+val jvmNativeSource = file("src/nativeInterop/cinterop")
+val jvmNativeKonan = File(System.getProperty("user.home"), ".konan/dependencies")
+val jvmNativeLlvm = jvmNativeKonan.listFiles()?.filter { it.name.matches(Regex("llvm-\\d+-x86_64-linux-essentials-.*")) }
+    ?.maxByOrNull { it.name }?.resolve("bin/clang")
+val jvmNativeMingw = jvmNativeKonan.resolve("msys2-mingw-w64-x86_64-2")
+
+val buildJvmWindows = tasks.register<Exec>("buildJvmNativeBridgeWindowsX64") {
+    description = "Compiles the Windows x64 Media Foundation shared library packaged into JVM resources."
+    val output = jvmBridgeRoot.map { it.file("windows-x86_64/kmplayer_mf.dll") }
+    inputs.files(jvmNativeSource.resolve("kmplayer_mf_bridge.cpp"))
+    inputs.dir(jvmNativeIncludes)
+    outputs.file(output)
+    doFirst {
+        output.get().asFile.parentFile.mkdirs()
+        val common = listOf(
+            "-shared", "-std=c++17", "-O2", "-DKMPLAYER_MF_SHARED", "-D_WIN32_WINNT=0x0A00",
+            "-DWINVER=0x0A00", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-I${jvmNativeIncludes.absolutePath}",
+            jvmNativeSource.resolve("kmplayer_mf_bridge.cpp").absolutePath,
+        )
+        val libraries = listOf(
+            "-lmfplat", "-lmfuuid", "-lole32", "-loleaut32", "-ld3d11", "-ldxgi", "-luuid", "-lwinhttp", "-lws2_32",
+        )
+        val override = providers.environmentVariable("KMPLAYER_JVM_WINDOWS_X64_CXX").orNull?.trim()?.split(Regex("\\s+"))
+        val compiler = override ?: if (jvmBridgeHost.contains("windows")) {
+            listOf("g++")
+        } else {
+            check(jvmNativeLlvm?.isFile == true && jvmNativeMingw.isDirectory) {
+                "Set KMPLAYER_JVM_WINDOWS_X64_CXX to a MinGW C++ compiler, or supply KMPLAYER_JVM_NATIVE_DIR"
+            }
+            listOf(
+                jvmNativeLlvm!!.absolutePath,
+                "--driver-mode=g++",
+                "--target=x86_64-w64-windows-gnu",
+                "--sysroot=${jvmNativeMingw.absolutePath}",
+            )
+        }
+        commandLine(
+            compiler + common + listOf("-static", "-static-libgcc", "-static-libstdc++") + libraries +
+                listOf(
+                    "-Wl,--start-group", "-lstdc++", "-lgcc_eh", "-lgcc", "-lwinpthread", "-Wl,--end-group",
+                    "-o", output.get().asFile.absolutePath,
+                ),
+        )
+    }
+}
+
+val buildJvmMac = listOf("X64" to "x86_64", "Arm64" to "aarch64").map { pair ->
+    val suffix = pair.first
+    val arch = pair.second
+    tasks.register<Exec>("buildJvmNativeBridgeMacos$suffix") {
+        description = "Compiles the macOS $arch AVFoundation dynamic library packaged into JVM resources."
+        val output = jvmBridgeRoot.map { it.file("macos-$arch/libkmplayer_av.dylib") }
+        inputs.files(jvmNativeSource.resolve("kmplayer_av_bridge.m"))
+        inputs.dir(jvmNativeIncludes)
+        outputs.file(output)
+        doFirst {
+            output.get().asFile.parentFile.mkdirs()
+            val compiler = providers.environmentVariable("KMPLAYER_JVM_MACOS_${suffix.uppercase()}_CC").orNull
+                ?.trim()?.split(Regex("\\s+")) ?: listOf("xcrun", "--sdk", "macosx", "clang")
+            commandLine(
+                compiler + listOf(
+                    "-dynamiclib", "-O2", "-fobjc-arc", "-fblocks", "-arch", if (arch == "aarch64") "arm64" else arch,
+                    "-mmacosx-version-min=11.0", "-I${jvmNativeIncludes.absolutePath}",
+                    jvmNativeSource.resolve("kmplayer_av_bridge.m").absolutePath,
+                    "-framework", "Foundation", "-framework", "AVFoundation", "-framework", "CoreMedia",
+                    "-framework", "CoreVideo", "-framework", "CoreImage", "-framework", "CoreGraphics",
+                    "-framework", "MediaToolbox", "-framework", "AudioToolbox",
+                    "-Wl,-install_name,@rpath/libkmplayer_av.dylib", "-o", output.get().asFile.absolutePath,
+                ),
+            )
+        }
+    }
+}
+
+val jvmBridgeFiles = listOf(
+    "windows-x86_64/kmplayer_mf.dll",
+    "macos-x86_64/libkmplayer_av.dylib",
+    "macos-aarch64/libkmplayer_av.dylib",
+)
+val jvmRequiredBridges = providers.gradleProperty("kmplayer.requireAllJvmNatives").map(String::toBoolean).orElse(false)
+
+val verifyJvmNativeBridges = tasks.register("verifyJvmNativeBridges") {
+    description = "Verifies that all required JVM native media bridges are present before packaging."
+    mustRunAfter(buildJvmWindows)
+    mustRunAfter(buildJvmMac)
+    doLast {
+        val missing = jvmBridgeFiles.filter { relative ->
+            jvmPrebuiltRoot.orNull?.let { File(it, relative).isFile } != true &&
+                !jvmBridgeRoot.get().file(relative).asFile.isFile
+        }
+        check(missing.isEmpty()) {
+            "Missing JVM native bridges: $missing. Build on Windows/macOS or set KMPLAYER_JVM_NATIVE_DIR."
+        }
+    }
+}
+
+tasks.named<ProcessResources>("jvmProcessResources") {
+    // Prebuilt release files take precedence over locally generated files.
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    jvmPrebuiltRoot.orNull?.let { from(it) { into("native") } }
+    from(jvmBridgeRoot) { into("native") }
+    if (jvmPrebuiltRoot.orNull?.let { File(it, jvmBridgeFiles[0]).isFile } != true &&
+        (jvmBridgeHost.contains("windows") || jvmBridgeHost.contains("linux") && jvmNativeLlvm?.isFile == true && jvmNativeMingw.isDirectory)
+    ) {
+        dependsOn(buildJvmWindows)
+    }
+    if (jvmBridgeHost.contains("mac")) dependsOn(buildJvmMac)
+    if (jvmRequiredBridges.get()) dependsOn(verifyJvmNativeBridges)
+}
+
+tasks.named<Jar>("jvmJar") {
+    if (jvmRequiredBridges.get()) dependsOn(verifyJvmNativeBridges)
+}

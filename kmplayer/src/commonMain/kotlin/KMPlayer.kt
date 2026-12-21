@@ -4,6 +4,7 @@ import dev.brahmkshatriya.kmplayer.internal.KMPlayerBackend
 import dev.brahmkshatriya.kmplayer.internal.KMMediaCache
 import dev.brahmkshatriya.kmplayer.internal.createPlatformKMPlayerBackend
 import dev.brahmkshatriya.kmplayer.internal.createPlatformMediaCache
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -15,6 +16,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.time.Duration
 
 public enum class KMMediaStatus {
@@ -34,7 +37,7 @@ public enum class KMBackendKind {
     HtmlMedia,
 }
 
-internal const val KMPlayerMaxVolume: Double = 1000.0
+internal const val KM_PLAYER_MAX_VOLUME: Double = 1000.0
 
 public enum class KMMediaSourceType {
     Auto,
@@ -49,18 +52,42 @@ public enum class KMVideoScale {
 }
 
 internal fun validateMediaHeaders(headers: Map<String, String>) {
-    headers.forEach { (name, value) ->
-        require(name.isNotBlank()) { "Header name must not be blank" }
+    headers.forEach { (key, value) ->
+        require(key.isNotBlank()) { "Header name must not be blank" }
         require(
-            name.none {
+            key.none {
                 it == ':' || it == '\r' || it == '\n' || it == '\u0000' ||
                     it.code <= 0x20 || it.code >= 0x7f
             },
-        ) { "Invalid HTTP header name: $name" }
+        ) { "Invalid HTTP header name: $key" }
         require(value.none { it == '\r' || it == '\n' || it == '\u0000' }) {
-            "Invalid HTTP header value for $name"
+            "Invalid HTTP header value for $key"
         }
     }
+}
+
+/**
+ * Custom byte-stream media source backed by caller-provided byte ranges (for example,
+ * encrypted, procedurally generated, or extension-bridged media).
+ */
+public interface KMByteStream {
+    /** Total length in bytes when known, or `null` for an unbounded or unknown-length stream. */
+    public val contentLength: Long?
+
+    /** Whether [open] supports non-zero `offset` values for seeking. */
+    public val seekable: Boolean
+
+    /** Opens a streaming [KMByteReader] starting at byte [offset], optionally bounded to [length] bytes. */
+    public suspend fun open(offset: Long = 0L, length: Long? = null): KMByteReader
+}
+
+/** Active byte reader returned by [KMByteStream.open]. */
+public interface KMByteReader {
+    /** Reads up to [maxBytes] bytes, or returns `null` at end of stream. */
+    public suspend fun read(maxBytes: Int = 64 * 1024): ByteArray?
+
+    /** Releases underlying resources held by this reader. */
+    public suspend fun close()
 }
 
 public data class KMMediaSource(
@@ -68,16 +95,69 @@ public data class KMMediaSource(
     val mimeType: String? = null,
     val type: KMMediaSourceType = KMMediaSourceType.Auto,
     val headers: Map<String, String> = emptyMap(),
+    val rawStream: KMByteStream? = null,
+    val mergedAudio: KMMediaSource? = null,
+    val mergedVideo: KMMediaSource? = null,
 ) {
     init {
         validateMediaHeaders(headers)
+        require((mergedAudio == null) == (mergedVideo == null)) {
+            "Both mergedAudio and mergedVideo must be provided together"
+        }
+        require(!(rawStream != null && mergedAudio != null)) {
+            "A KMMediaSource cannot combine rawStream with mergedAudio/mergedVideo"
+        }
+        if (mergedAudio != null && mergedVideo != null) {
+            require(!mergedAudio.isMerged && !mergedVideo.isMerged) {
+                "Nested merged KMMediaSource instances are not supported"
+            }
+        }
     }
 
+    public val isRaw: Boolean
+        get() = rawStream != null
+
+    public val isMerged: Boolean
+        get() = mergedAudio != null && mergedVideo != null
+
     public val isHls: Boolean
-        get() = type == KMMediaSourceType.Hls ||
-            mimeType.equals("application/vnd.apple.mpegurl", ignoreCase = true) ||
-            mimeType.equals("application/x-mpegurl", ignoreCase = true) ||
-            uri.substringBefore('?').substringBefore('#').endsWith(".m3u8", ignoreCase = true)
+        get() = !isRaw && !isMerged && (
+            type == KMMediaSourceType.Hls ||
+                mimeType.equals("application/vnd.apple.mpegurl", ignoreCase = true) ||
+                mimeType.equals("application/x-mpegurl", ignoreCase = true) ||
+                uri.substringBefore('?').substringBefore('#').endsWith(".m3u8", ignoreCase = true)
+            )
+
+    public companion object {
+        public fun raw(
+            stream: KMByteStream,
+            mimeType: String? = null,
+            uri: String = "kmplayer-raw://stream",
+        ): KMMediaSource {
+            require(uri.isNotBlank()) { "Raw media URI identifier must not be blank" }
+            return KMMediaSource(
+                uri = uri,
+                mimeType = mimeType,
+                type = KMMediaSourceType.Auto,
+                rawStream = stream,
+            )
+        }
+
+        public fun merged(
+            audio: KMMediaSource,
+            video: KMMediaSource,
+            uri: String = video.uri.ifBlank { audio.uri }.ifBlank { "kmplayer-merged://stream" },
+        ): KMMediaSource {
+            require(uri.isNotBlank()) { "Merged media URI identifier must not be blank" }
+            return KMMediaSource(
+                uri = uri,
+                mimeType = video.mimeType ?: audio.mimeType,
+                type = KMMediaSourceType.Auto,
+                mergedAudio = audio,
+                mergedVideo = video,
+            )
+        }
+    }
 }
 
 public data class KMPlayerCapabilities(
@@ -88,8 +168,10 @@ public data class KMPlayerCapabilities(
     val seeking: Boolean = true,
     val playbackRate: Boolean = true,
     val nativeVideoSurface: Boolean = true,
-    val maxVolume: Double = KMPlayerMaxVolume,
+    val maxVolume: Double = KM_PLAYER_MAX_VOLUME,
     val customHeaders: Boolean = true,
+    val rawByteStream: Boolean = true,
+    val mergedSources: Boolean = true,
 )
 
 public data class KMPlayerState(
@@ -184,6 +266,7 @@ public class KMPlayer internal constructor(
     private val cacheDelegate = lazy { cacheOverride ?: config.cache?.let(::createPlatformMediaCache) }
     private val mediaCache: KMMediaCache? get() = cacheDelegate.value
     private val localUriMapping = MutableStateFlow<Pair<String, String>?>(null)
+    private val loadMutex = Mutex()
     /** Preserve the requested URL and expose completed cached files as fully buffered. */
     public val state: StateFlow<KMPlayerState> = combine(platformBackend.state, localUriMapping) { value, mapping ->
         if (mapping != null && value.uri == mapping.first) value.copy(
@@ -241,30 +324,54 @@ public class KMPlayer internal constructor(
         headers: Map<String, String> = emptyMap(),
     ): KMResult<Unit> = load(KMMediaSource(uri, mimeType, type, headers), playWhenReady)
 
-    public suspend fun load(source: KMMediaSource, playWhenReady: Boolean = false): KMResult<Unit> {
-        // HLS may consist of playlists and multiple segments: never cache it as a single file.
-        val cache = mediaCache?.takeIf {
-            !source.isHls && (source.uri.startsWith("https://") || source.uri.startsWith("http://"))
+    public suspend fun load(
+        stream: KMByteStream,
+        playWhenReady: Boolean = false,
+        mimeType: String? = null,
+        uri: String = "kmplayer-raw://stream",
+    ): KMResult<Unit> = load(KMMediaSource.raw(stream, mimeType, uri), playWhenReady)
+
+    public suspend fun loadMerged(
+        audio: KMMediaSource,
+        video: KMMediaSource,
+        playWhenReady: Boolean = false,
+        uri: String = video.uri.ifBlank { audio.uri }.ifBlank { "kmplayer-merged://stream" },
+    ): KMResult<Unit> = load(KMMediaSource.merged(audio, video, uri), playWhenReady)
+
+    public suspend fun load(source: KMMediaSource, playWhenReady: Boolean = false): KMResult<Unit> =
+        loadMutex.withLock {
+            // HLS, raw streams, and merged sources cannot be cached as a single static HTTP file.
+            val cache = mediaCache?.takeIf {
+                !source.isRaw && !source.isMerged && !source.isHls &&
+                    (source.uri.startsWith("https://") || source.uri.startsWith("http://"))
+            }
+            val requestHeaders = source.headers.toMap()
+            val previousMapping = localUriMapping.value
+            try {
+                val localUri = cache?.cachedUri(source.uri, requestHeaders)
+                if (localUri != null) {
+                    localUriMapping.value = localUri to source.uri
+                    val cachedResult = platformBackend.load(
+                        source.copy(uri = localUri, headers = emptyMap()),
+                        playWhenReady,
+                    )
+                    if (cachedResult is KMResult.Success) return@withLock cachedResult
+                    // A cached file may be unsupported or damaged; retry the original URL.
+                    cache.invalidate(source.uri, requestHeaders)
+                }
+                localUriMapping.value = null
+                val result = platformBackend.load(source, playWhenReady)
+                if (result is KMResult.Success) {
+                    if (cache != null) cacheScope.launch { cache.store(source.uri, requestHeaders) }
+                } else {
+                    localUriMapping.value = previousMapping
+                }
+                result
+            } catch (cancelled: CancellationException) {
+                localUriMapping.value = previousMapping
+                throw cancelled
+            }
         }
-        val requestHeaders = source.headers.toMap()
-        val localUri = cache?.cachedUri(source.uri, requestHeaders)
-        if (localUri != null) {
-            localUriMapping.value = localUri to source.uri
-            val cachedResult = platformBackend.load(
-                source.copy(uri = localUri, headers = emptyMap()),
-                playWhenReady,
-            )
-            if (cachedResult is KMResult.Success) return cachedResult
-            // A cached file may be unsupported or damaged; retry the original URL.
-            cache.invalidate(source.uri, requestHeaders)
-        }
-        localUriMapping.value = null
-        val result = platformBackend.load(source, playWhenReady)
-        if (result is KMResult.Success && cache != null) {
-            cacheScope.launch { cache.store(source.uri, requestHeaders) }
-        }
-        return result
-    }
 
     public fun play(): KMResult<Unit> = platformBackend.play()
     public fun pause(): KMResult<Unit> = platformBackend.pause()
@@ -330,7 +437,8 @@ public class KMPlayer internal constructor(
     }
 
     public companion object {
-        public const val MaxVolume: Double = KMPlayerMaxVolume
+        @Suppress("ConstPropertyName")
+        public const val MaxVolume: Double = KM_PLAYER_MAX_VOLUME
 
         public fun create(config: KMPlayerConfig = KMPlayerConfig()): KMResult<KMPlayer> =
             when (val backend = createPlatformKMPlayerBackend(config)) {

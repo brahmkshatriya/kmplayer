@@ -29,6 +29,16 @@ enum kmplayer_mf_event {
 KMPLAYER_MF_API kmplayer_mf_player *kmplayer_mf_player_create(int audio_only, char *error_message, size_t error_message_size);
 KMPLAYER_MF_API void kmplayer_mf_player_destroy(kmplayer_mf_player *player);
 
+typedef struct kmplayer_mf_raw_callbacks {
+    int64_t content_length;
+    int seekable;
+    void *(*open)(void *user_data, int64_t offset, int64_t length);
+    int (*read)(void *reader_handle, uint8_t *buffer, int max_bytes);
+    void (*close_reader)(void *reader_handle);
+    void (*destroy)(void *user_data);
+    void *user_data;
+} kmplayer_mf_raw_callbacks;
+
 KMPLAYER_MF_API int kmplayer_mf_player_load(kmplayer_mf_player *player, const char *uri_utf8, int play_when_ready);
 KMPLAYER_MF_API int kmplayer_mf_player_load_with_headers(
     kmplayer_mf_player *player,
@@ -36,6 +46,12 @@ KMPLAYER_MF_API int kmplayer_mf_player_load_with_headers(
     const char *const *header_names,
     const char *const *header_values,
     int header_count,
+    int play_when_ready
+);
+KMPLAYER_MF_API int kmplayer_mf_player_load_raw(
+    kmplayer_mf_player *player,
+    const char *mime_type_utf8,
+    const kmplayer_mf_raw_callbacks *raw,
     int play_when_ready
 );
 KMPLAYER_MF_API int kmplayer_mf_player_play(kmplayer_mf_player *player);

@@ -1,3 +1,4 @@
+@file:Suppress("UnnecessaryOptInAnnotation")
 @file:OptIn(ExperimentalWasmJsInterop::class)
 
 package dev.brahmkshatriya.kmplayer.internal

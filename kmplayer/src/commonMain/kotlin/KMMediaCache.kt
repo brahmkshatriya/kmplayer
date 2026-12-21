@@ -3,11 +3,13 @@ package dev.brahmkshatriya.kmplayer.internal
 import io.ktor.client.HttpClient
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
+import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.isSuccess
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -74,7 +76,7 @@ internal class DiskKMMediaCache(
 
     override suspend fun cachedUri(sourceUrl: String, headers: Map<String, String>): String? = withContext(Dispatchers.Default) {
         if (!sourceUrl.startsWith("https://") && !sourceUrl.startsWith("http://")) return@withContext null
-        runCatching {
+        try {
             mutex.withLock {
                 val path = entry(sourceUrl, headers)
                 if ((files.metadataOrNull(path)?.size ?: 0L) <= 0L) return@withLock null
@@ -85,16 +87,23 @@ internal class DiskKMMediaCache(
                 val uriPath = if (nativePath.startsWith('/')) nativePath else "/$nativePath"
                 "file://${uriPath.replace("%", "%25").replace(" ", "%20").replace("#", "%23")}"
             }
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     override suspend fun invalidate(sourceUrl: String, headers: Map<String, String>) = withContext(Dispatchers.Default) {
-        runCatching {
+        try {
             mutex.withLock {
                 val path = entry(sourceUrl, headers)
                 files.delete(path, mustExist = false)
                 files.delete("$path.used".toPath(), mustExist = false)
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
         }
         Unit
     }
@@ -109,52 +118,72 @@ internal class DiskKMMediaCache(
         if (!claim) return
         try {
             withContext(Dispatchers.Default) {
-                files.createDirectories(directory)
-                val part = ("$dest.part").toPath()
-                try {
-                    http.prepareGet(sourceUrl) {
-                        headers.forEach { (name, value) -> header(name, value) }
-                    }.execute { response ->
-                        if (!response.status.isSuccess()) return@execute
-                        val cacheControl = response.headers["Cache-Control"].orEmpty().lowercase()
-                        if (cacheControl.contains("no-store")) return@execute
-                        val length = response.headers["Content-Length"]?.toLongOrNull()
-                        if (length != null && length > config.maxTrackBytes) return@execute
-                        val type = response.headers["Content-Type"].orEmpty().lowercase()
-                        if (type.startsWith("text/") || type.contains("json") ||
-                            type.contains("mpegurl") || type.contains("dash+xml")) return@execute
-                        var total = 0L
-                        val channel = response.bodyAsChannel()
-                        val sink = files.sink(part).buffer()
-                        try {
-                            val buffer = ByteArray(64 * 1024)
-                            while (true) {
-                                val count = channel.readAvailable(buffer, 0, buffer.size)
-                                if (count < 0) break
-                                if (count == 0) continue
-                                total += count
-                                if (total > config.maxTrackBytes) return@execute
-                                sink.write(buffer, 0, count)
-                            }
-                        } finally { sink.close() }
-                        if (total == 0L || (length != null && total != length)) return@execute
-                        mutex.withLock {
-                            files.atomicMove(part, dest)
-                            touch(dest)
-                            evict(except = dest)
-                        }
-                    }
-                } finally {
-                    if (files.exists(part)) files.delete(part)
-                }
+                downloadToDisk(sourceUrl, headers, dest)
             }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) {
             // Unavailable network, unsupported format or full storage: stream normally.
         } finally {
-            mutex.withLock { downloading.remove(dest.toString()) }
+            withContext(NonCancellable) {
+                mutex.withLock { downloading.remove(dest.toString()) }
+            }
         }
+    }
+
+    private suspend fun downloadToDisk(sourceUrl: String, headers: Map<String, String>, dest: Path) {
+        files.createDirectories(directory)
+        val part = ("$dest.part").toPath()
+        try {
+            http.prepareGet(sourceUrl) {
+                headers.forEach { (key, value) -> header(key, value) }
+            }.execute { response ->
+                writeResponseToPart(response, part, dest)
+            }
+        } finally {
+            if (files.exists(part)) files.delete(part)
+        }
+    }
+
+    private suspend fun writeResponseToPart(response: HttpResponse, part: Path, dest: Path) {
+        if (!response.status.isSuccess()) return
+        val cacheControl = response.headers["Cache-Control"].orEmpty().lowercase()
+        if (cacheControl.contains("no-store")) return
+        val length = response.headers["Content-Length"]?.toLongOrNull()
+        if (length != null && length > config.maxTrackBytes) return
+        val type = response.headers["Content-Type"].orEmpty().lowercase()
+        if (type.startsWith("text/") || type.contains("json") ||
+            type.contains("mpegurl") || type.contains("dash+xml")
+        ) {
+            return
+        }
+        val total = copyChannelToPart(response, part) ?: return
+        if (total == 0L || (length != null && total != length)) return
+        mutex.withLock {
+            files.atomicMove(part, dest)
+            touch(dest)
+            evict(except = dest)
+        }
+    }
+
+    private suspend fun copyChannelToPart(response: HttpResponse, part: Path): Long? {
+        var total = 0L
+        val channel = response.bodyAsChannel()
+        val sink = files.sink(part).buffer()
+        try {
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val count = channel.readAvailable(buffer, 0, buffer.size)
+                if (count < 0) break
+                if (count == 0) continue
+                total += count
+                if (total > config.maxTrackBytes) return null
+                sink.write(buffer, 0, count)
+            }
+        } finally {
+            sink.close()
+        }
+        return total
     }
 
     /** Sort by last usage, leaving a recently completed track intact. */

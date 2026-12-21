@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class)
 
 package dev.brahmkshatriya.kmplayer.compose
 
@@ -11,6 +11,7 @@ import androidx.compose.ui.viewinterop.NativeView
 import dev.brahmkshatriya.kmplayer.KMPlayer
 import dev.brahmkshatriya.kmplayer.KMVideoScale
 import dev.brahmkshatriya.kmplayer.renderVideoFrameBgra
+import kotlinx.cinterop.ExperimentalForeignApi
 
 @Composable
 internal actual fun PlatformKMVideoSurface(

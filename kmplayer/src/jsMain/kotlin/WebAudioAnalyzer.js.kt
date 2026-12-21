@@ -63,7 +63,7 @@ internal actual fun openWebSpectrumReader(
             val samples = if (includeWaveform) FloatArray(wave.length) else null
             var energy = 0.0
             var peak = 0f
-            for (i in 0 until wave.length) {
+            repeat(wave.length) { i ->
                 val value = (wave.asDynamic()[i] as Number).toFloat()
                 samples?.set(i, value)
                 energy += value * value

@@ -35,6 +35,7 @@ private class JsHlsController(private val hls: HlsExternal) : HlsJs {
     }
 }
 
+@Suppress("unused")
 private fun createHlsConfigJs(headersJson: String): Any = js("""(function() {
     var pairs = JSON.parse(headersJson);
     return {
@@ -55,6 +56,7 @@ private fun createHlsConfigJs(headersJson: String): Any = js("""(function() {
     };
 })()""")
 
+@Suppress("unused")
 private fun fetchMediaObjectUrlJs(
     uri: String,
     headersJson: String,
@@ -77,7 +79,33 @@ private fun fetchMediaObjectUrlJs(
         .catch(function(err) { onError(String((err && err.message) || err || 'Fetch failed')); });
 })()""")
 
+@Suppress("unused")
 private fun revokeMediaObjectUrlJs(url: String): Unit = js("URL.revokeObjectURL(url)")
+
+private fun createPartsArrayJs(): Any = js("[]")
+
+@Suppress("unused")
+private fun pushChunkJs(parts: Any, chunk: ByteArray): Unit = js("""(function() {
+    var copy = new Uint8Array(chunk.byteLength);
+    copy.set(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+    parts.push(copy);
+})()""")
+
+@Suppress("unused")
+private fun finishBlobUrlJs(parts: Any, mimeType: String): String = js("""(function() {
+    var blob = mimeType ? new Blob(parts, { type: mimeType }) : new Blob(parts);
+    return URL.createObjectURL(blob);
+})()""")
+
+private class JsBlobUrlBuilder : BlobUrlBuilder {
+    private val parts = createPartsArrayJs()
+    override fun append(chunk: ByteArray) {
+        if (chunk.isNotEmpty()) pushChunkJs(parts, chunk)
+    }
+    override fun finish(mimeType: String?): String = finishBlobUrlJs(parts, mimeType.orEmpty())
+}
+
+internal actual fun createBlobUrlBuilder(): BlobUrlBuilder = JsBlobUrlBuilder()
 
 internal actual fun createHlsJs(headers: Map<String, String>): HlsJs? {
     if (!HlsExternal.isSupported()) return null
