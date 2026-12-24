@@ -1,8 +1,11 @@
 package dev.brahmkshatriya.kmplayer
 
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlin.math.PI
+import kotlin.math.sin
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -97,6 +100,65 @@ class LinuxRawAndMergedIntegrationTest {
         }
     }
 
+    @Test
+    fun nativeGStreamerAudioAnalyzerMatchesPcmSpectrumAnalyzer(): Unit = runBlocking {
+        // Bin 4 at 44100 Hz / 1024 FFT = 172.265625 Hz, amplitude 0.6 (-4.44 dBFS).
+        // Add an anti-phase stereo tone (0.35 on L, -0.35 on R) that cancels in mono (L+R)/2:
+        // mono peak must stay ~0.6 (matching Android's KMPcmSpectrumAnalyzer), not ~0.95 stereo peak.
+        val sampleRate = 44_100
+        val fftSize = 1024
+        val toneHz = 4.0 * sampleRate / fftSize
+        val wavBytes = createStereoToneWavBytes(
+            sampleRate = sampleRate,
+            durationMs = 1500,
+            monoToneHz = toneHz,
+            monoAmplitude = 0.6,
+            antiPhaseToneHz = 2000.0,
+            antiPhaseAmplitude = 0.35,
+        )
+        val rawStream = InMemoryByteStream(wavBytes)
+
+        val playerResult = KMPlayer.create(
+            KMPlayerConfig(requireHls = false, audioOnly = true, cache = null),
+        )
+        assertIs<KMResult.Success<KMPlayer>>(playerResult)
+        val player = playerResult.value
+
+        try {
+            val analyzerResult = player.createAudioAnalyzer(
+                KMAudioAnalyzerConfig(
+                    fftSize = fftSize,
+                    updateRateHz = 60,
+                    smoothing = 0f,
+                    includeWaveform = true,
+                ),
+            )
+            assertIs<KMResult.Success<KMAudioAnalyzer>>(analyzerResult)
+            val analyzer = analyzerResult.value
+            try {
+                assertIs<KMResult.Success<Unit>>(
+                    player.load(rawStream, mimeType = "audio/wav", playWhenReady = true),
+                )
+                val frame = withTimeout(10.seconds) {
+                    analyzer.frames.filterNotNull().first { (it.peak ?: 0f) > 0.3f }
+                }
+                assertEquals(sampleRate, frame.sampleRateHz)
+                assertEquals(fftSize, frame.fftSize)
+                assertEquals(fftSize, frame.waveform?.size)
+                assertEquals(0.6f, checkNotNull(frame.peak), absoluteTolerance = 0.05f)
+                assertEquals(-4.44f, frame.magnitudesDb[4], absoluteTolerance = 0.6f)
+                assertTrue(
+                    frame.magnitudesDb[4] > frame.magnitudesDb[20] + 40f,
+                    "Expected clean Hann tone separation at bin 4, got b4=${frame.magnitudesDb[4]}, b20=${frame.magnitudesDb[20]}",
+                )
+            } finally {
+                analyzer.close()
+            }
+        } finally {
+            player.close()
+        }
+    }
+
     private class InMemoryByteStream(
         private val data: ByteArray,
         private val openedOffsets: MutableList<Long>? = null,
@@ -157,6 +219,58 @@ class LinuxRawAndMergedIntegrationTest {
         putShortLE(34, 16)
         putAscii(36, "data")
         putIntLE(40, dataSize)
+        return out
+    }
+
+    private fun createStereoToneWavBytes(
+        sampleRate: Int,
+        durationMs: Int,
+        monoToneHz: Double,
+        monoAmplitude: Double,
+        antiPhaseToneHz: Double,
+        antiPhaseAmplitude: Double,
+    ): ByteArray {
+        val frameCount = sampleRate * durationMs / 1000
+        val channels = 2
+        val dataSize = frameCount * channels * 2
+        val out = ByteArray(44 + dataSize)
+        fun putAscii(offset: Int, text: String) {
+            text.forEachIndexed { idx, ch -> out[offset + idx] = ch.code.toByte() }
+        }
+        fun putIntLE(offset: Int, value: Int) {
+            out[offset] = (value and 0xff).toByte()
+            out[offset + 1] = ((value ushr 8) and 0xff).toByte()
+            out[offset + 2] = ((value ushr 16) and 0xff).toByte()
+            out[offset + 3] = ((value ushr 24) and 0xff).toByte()
+        }
+        fun putShortLE(offset: Int, value: Int) {
+            out[offset] = (value and 0xff).toByte()
+            out[offset + 1] = ((value ushr 8) and 0xff).toByte()
+        }
+        putAscii(0, "RIFF")
+        putIntLE(4, 36 + dataSize)
+        putAscii(8, "WAVE")
+        putAscii(12, "fmt ")
+        putIntLE(16, 16)
+        putShortLE(20, 1)
+        putShortLE(22, channels)
+        putIntLE(24, sampleRate)
+        putIntLE(28, sampleRate * channels * 2)
+        putShortLE(32, channels * 2)
+        putShortLE(34, 16)
+        putAscii(36, "data")
+        putIntLE(40, dataSize)
+        var offset = 44
+        for (i in 0 until frameCount) {
+            val t = i.toDouble() / sampleRate
+            val mono = monoAmplitude * sin(2.0 * PI * monoToneHz * t)
+            val diff = antiPhaseAmplitude * sin(2.0 * PI * antiPhaseToneHz * t)
+            val left = ((mono + diff).coerceIn(-1.0, 1.0) * 32767.0).toInt()
+            val right = ((mono - diff).coerceIn(-1.0, 1.0) * 32767.0).toInt()
+            putShortLE(offset, left)
+            putShortLE(offset + 2, right)
+            offset += 4
+        }
         return out
     }
 

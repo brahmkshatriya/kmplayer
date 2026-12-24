@@ -3,18 +3,30 @@ package dev.brahmkshatriya.kmplayer.internal
 import dev.brahmkshatriya.kmplayer.KMResult
 import org.w3c.dom.HTMLMediaElement
 
+internal data class HlsStreamStats(
+    val bitrateBps: Int? = null,
+    val codec: String? = null,
+    val bandwidthEstimateBps: Long? = null,
+)
+
 internal interface HlsJs {
     fun attachMedia(media: HTMLMediaElement)
     fun loadSource(uri: String)
+    fun currentStats(): HlsStreamStats? = null
     fun destroy()
 }
+
+internal data class FetchedObjectUrl(
+    val url: String,
+    val byteLength: Long? = null,
+)
 
 internal expect fun createHlsJs(headers: Map<String, String> = emptyMap()): HlsJs?
 
 internal expect suspend fun fetchMediaObjectUrl(
     uri: String,
     headers: Map<String, String>,
-): KMResult<String>
+): KMResult<FetchedObjectUrl>
 
 internal expect fun revokeMediaObjectUrl(url: String)
 

@@ -1,18 +1,24 @@
 package dev.brahmkshatriya.kmplayer
 
 import dev.brahmkshatriya.kmplayer.internal.KMGstreamerSpectrumAnalyzer
+import dev.brahmkshatriya.kmplayer.internal.KMPcmClockState
+import dev.brahmkshatriya.kmplayer.internal.KMPcmFrameClock
 import dev.brahmkshatriya.kmplayer.internal.KMPcmSpectrumAnalyzer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlin.concurrent.Volatile
 import kotlin.math.PI
 import kotlin.math.sin
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -76,24 +82,82 @@ class KMAudioAnalyzerTest {
     }
 
     @Test
-    fun pcmAnalyzerMatchesGStreamerWindowAndAveragesInDecibels() = runTest {
-        val config = KMAudioAnalyzerConfig(fftSize = 256, updateRateHz = 16, smoothing = 0f, includeWaveform = true)
-        val analyzer = KMPcmSpectrumAnalyzer(config, matchGStreamer = true) {}
+    fun pcmAnalyzerUsesHannWindowFullScaleSinusoidUnitsAndWindowPeak() = runTest {
+        val config = KMAudioAnalyzerConfig(fftSize = 256, updateRateHz = 32, smoothing = 0f, includeWaveform = true)
+        val analyzer = KMPcmSpectrumAnalyzer(config) {}
         try {
-            // GStreamer transforms two 254-sample windows in this 512-sample interval.
             val samples = FloatArray(512) { index ->
-                val gain = if (index < 254) 0.8 else 0.2
-                (gain * sin(2.0 * PI * 4 * index / 254)).toFloat()
+                (0.8 * sin(2.0 * PI * 4 * index / 256)).toFloat()
             }
             analyzer.offer(samples, 8192)
             val frame = withContext(Dispatchers.Default) {
                 withTimeout(4.seconds) { analyzer.frames.filterNotNull().first() }
             }
-            assertEquals(-7.99f, frame.magnitudesDb[4], absoluteTolerance = 0.02f)
-            assertEquals(-15.34f, frame.magnitudesDb[5], absoluteTolerance = 0.02f)
-            assertTrue(frame.magnitudesDb[22] < -100f)
-            assertEquals(0.8f, checkNotNull(frame.peak), absoluteTolerance = 0.001f)
+            assertEquals(-1.94f, frame.magnitudesDb[4], absoluteTolerance = 0.1f)
+            assertTrue(frame.magnitudesDb[4] > frame.magnitudesDb[22] + 60f)
+            assertEquals(0.8f, checkNotNull(frame.peak), absoluteTolerance = 0.01f)
             assertEquals(config.fftSize, frame.waveform?.size)
+        } finally {
+            analyzer.close()
+        }
+    }
+
+    @Test
+    fun pacedAnalyzerReleasesBurstFramesAtPlaybackClockTimestamps() = runTest {
+        class TestFrameClock : KMPcmFrameClock {
+            @Volatile
+            private var state = KMPcmClockState(
+                clockGeneration = 1,
+                positionUs = null,
+                playing = false,
+                speed = 1f,
+            )
+            private val wake = Channel<Unit>(Channel.CONFLATED)
+
+            override fun currentState(): KMPcmClockState = state
+
+            override suspend fun awaitChange() {
+                wake.receive()
+            }
+
+            fun update(newState: KMPcmClockState) {
+                state = newState
+                wake.trySend(Unit)
+            }
+        }
+
+        val clock = TestFrameClock()
+        val analyzer = KMPcmSpectrumAnalyzer(
+            KMAudioAnalyzerConfig(fftSize = 256, updateRateHz = 10, smoothing = 0f),
+            frameClock = clock,
+        ) {}
+        try {
+            // Burst 0.4s of 8 kHz audio: quiet first 0.2s, loud sine second 0.2s.
+            val samples = FloatArray(3200) { i ->
+                val amp = if (i < 1600) 0.1 else 0.85
+                (amp * sin(2.0 * PI * 8.0 * i / 256.0)).toFloat()
+            }
+            analyzer.offer(samples, sampleRateHz = 8000, startPtsUs = 0L, clockGeneration = 1)
+
+            // Clock is paused/unset: frames must stay queued, not burst out immediately.
+            withContext(Dispatchers.Default) { delay(60) }
+            assertNull(analyzer.frames.value)
+
+            // Playhead at 100 ms should release the quiet early segment, not the loud tail.
+            clock.update(KMPcmClockState(clockGeneration = 1, positionUs = 100_000L, playing = true, speed = 1f))
+            val earlyFrame = withContext(Dispatchers.Default) {
+                withTimeout(4.seconds) { analyzer.frames.filterNotNull().first() }
+            }
+            assertTrue(checkNotNull(earlyFrame.peak) < 0.25f, "Expected quiet early peak, got ${earlyFrame.peak}")
+
+            // Advancing playhead into the loud second half releases the loud frame.
+            clock.update(KMPcmClockState(clockGeneration = 1, positionUs = 350_000L, playing = true, speed = 1f))
+            val lateFrame = withContext(Dispatchers.Default) {
+                withTimeout(4.seconds) {
+                    analyzer.frames.filterNotNull().first { (it.peak ?: 0f) > 0.6f }
+                }
+            }
+            assertTrue(checkNotNull(lateFrame.peak) > 0.6f, "Expected loud late peak, got ${lateFrame.peak}")
         } finally {
             analyzer.close()
         }

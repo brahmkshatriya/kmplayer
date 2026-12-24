@@ -31,10 +31,56 @@ private class WasmHlsController(private val hls: HlsExternal) : HlsJs {
         hls.loadSource(uri)
     }
 
+    override fun currentStats(): HlsStreamStats? {
+        val bitrate = readHlsBitrateBpsJs(hls)
+        val codec = readHlsAudioCodecJs(hls).takeIf { it.isNotBlank() }
+        val bw = readHlsBandwidthEstimateJs(hls).toLong().takeIf { it > 0L }
+        if (bitrate <= 0 && codec == null && bw == null) return null
+        return HlsStreamStats(
+            bitrateBps = bitrate.takeIf { it > 0 },
+            codec = codec,
+            bandwidthEstimateBps = bw,
+        )
+    }
+
     override fun destroy() {
         hls.destroy()
     }
 }
+
+@Suppress("unused")
+private fun readHlsBitrateBpsJs(hls: HlsExternal): Int = js("""(() => {
+    try {
+        const levels = hls && hls.levels;
+        if (!levels || !levels.length) return 0;
+        let idx = typeof hls.currentLevel === 'number' && hls.currentLevel >= 0 ? hls.currentLevel : hls.loadLevel;
+        if (typeof idx !== 'number' || idx < 0 || idx >= levels.length) idx = 0;
+        const level = levels[idx];
+        const bps = level && (level.bitrate || level.maxBitrate || 0);
+        return typeof bps === 'number' && isFinite(bps) && bps > 0 ? Math.round(bps) : 0;
+    } catch (_) { return 0; }
+})()""")
+
+@Suppress("unused")
+private fun readHlsAudioCodecJs(hls: HlsExternal): String = js("""(() => {
+    try {
+        const levels = hls && hls.levels;
+        if (!levels || !levels.length) return '';
+        let idx = typeof hls.currentLevel === 'number' && hls.currentLevel >= 0 ? hls.currentLevel : hls.loadLevel;
+        if (typeof idx !== 'number' || idx < 0 || idx >= levels.length) idx = 0;
+        const level = levels[idx];
+        const codec = level && (level.audioCodec || level.codecSet || '');
+        return typeof codec === 'string' ? codec : '';
+    } catch (_) { return ''; }
+})()""")
+
+@Suppress("unused")
+private fun readHlsBandwidthEstimateJs(hls: HlsExternal): Double = js("""(() => {
+    try {
+        const bw = hls && hls.bandwidthEstimate;
+        return typeof bw === 'number' && isFinite(bw) && bw > 0 ? bw : 0;
+    } catch (_) { return 0; }
+})()""")
 
 @Suppress("unused")
 private fun createHlsConfigJs(headersJson: String): JsAny = js("""(() => {
@@ -61,7 +107,7 @@ private fun createHlsConfigJs(headersJson: String): JsAny = js("""(() => {
 private fun fetchMediaObjectUrlJs(
     uri: String,
     headersJson: String,
-    onSuccess: (String) -> Unit,
+    onSuccess: (String, Double) -> Unit,
     onError: (String) -> Unit,
 ): Unit = js("""(() => {
     const pairs = JSON.parse(headersJson);
@@ -76,7 +122,7 @@ private fun fetchMediaObjectUrlJs(
             }
             return response.blob();
         })
-        .then(function(blob) { onSuccess(URL.createObjectURL(blob)); })
+        .then(function(blob) { onSuccess(URL.createObjectURL(blob), blob.size || 0); })
         .catch(function(err) { onError(String((err && err.message) || err || 'Fetch failed')); });
 })()""")
 
@@ -145,14 +191,21 @@ internal actual fun createHlsJs(headers: Map<String, String>): HlsJs? {
 internal actual suspend fun fetchMediaObjectUrl(
     uri: String,
     headers: Map<String, String>,
-): KMResult<String> = suspendCancellableCoroutine { continuation ->
+): KMResult<FetchedObjectUrl> = suspendCancellableCoroutine { continuation ->
     val headersJson = encodeHeadersJson(headers)
     fetchMediaObjectUrlJs(
         uri = uri,
         headersJson = headersJson,
-        onSuccess = { objectUrl ->
+        onSuccess = { objectUrl, blobSize ->
             if (continuation.isActive) {
-                continuation.resume(KMResult.Success(objectUrl))
+                continuation.resume(
+                    KMResult.Success(
+                        FetchedObjectUrl(
+                            url = objectUrl,
+                            byteLength = blobSize.toLong().takeIf { it > 0L },
+                        ),
+                    ),
+                )
             } else {
                 revokeMediaObjectUrlJs(objectUrl)
             }

@@ -7,6 +7,7 @@ import kotlin.js.ExperimentalWasmJsInterop
 import dev.brahmkshatriya.kmplayer.KMBackendKind
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzer
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzerConfig
+import dev.brahmkshatriya.kmplayer.KMAudioStreamInfo
 import dev.brahmkshatriya.kmplayer.KMByteStream
 import dev.brahmkshatriya.kmplayer.KMMediaSource
 import dev.brahmkshatriya.kmplayer.KMMediaStatus
@@ -55,6 +56,7 @@ internal class WebKMPlayerBackend internal constructor(
     private var activeResolvedUri: String? = null
     private var activeResolvedVideoUri: String? = null
     private var activeResolvedAudioUri: String? = null
+    private var currentAudioByteLength: Long? = null
     private val activeObjectUrls = mutableListOf<String>()
     private var videoEnabled: Boolean = initialVideoEnabled
     private var pendingSeekSeconds: Double? = null
@@ -153,11 +155,12 @@ internal class WebKMPlayerBackend internal constructor(
                 newObjectUrls.clear()
                 currentSource = source
                 activeResolvedUri = null
-                activeResolvedAudioUri = resolvedAudio
-                activeResolvedVideoUri = resolvedVideo
+                activeResolvedAudioUri = resolvedAudio.url
+                activeResolvedVideoUri = resolvedVideo.url
+                currentAudioByteLength = resolvedAudio.byteLength
                 audioBuffering = true
                 videoBuffering = false
-                loadMerged(source, audioSrc, resolvedAudio, videoSrc, resolvedVideo, playWhenReady)
+                loadMerged(source, audioSrc, resolvedAudio.url, videoSrc, resolvedVideo.url, playWhenReady)
             } else {
                 val resolvedUri = when (val res = resolveSourceToUrl(source, generation, newObjectUrls)) {
                     is KMResult.Success -> res.value
@@ -172,12 +175,13 @@ internal class WebKMPlayerBackend internal constructor(
                 newObjectUrls.clear()
                 teardownMergedAudio()
                 currentSource = source
-                activeResolvedUri = resolvedUri
+                activeResolvedUri = resolvedUri.url
                 activeResolvedAudioUri = null
                 activeResolvedVideoUri = null
+                currentAudioByteLength = resolvedUri.byteLength
                 audioBuffering = true
                 videoBuffering = false
-                loadIntoSingleMedia(source, resolvedUri, playWhenReady)
+                loadIntoSingleMedia(source, resolvedUri.url, playWhenReady)
             }
         } catch (cancelled: CancellationException) {
             revokeNewObjectUrls()
@@ -192,7 +196,7 @@ internal class WebKMPlayerBackend internal constructor(
         source: KMMediaSource,
         generation: Long,
         createdObjectUrls: MutableList<String>,
-    ): KMResult<String> {
+    ): KMResult<FetchedObjectUrl> {
         val rawStream = source.rawStream
         if (rawStream != null) {
             return bufferRawStreamToObjectUrl(rawStream, source.mimeType, generation, createdObjectUrls)
@@ -205,20 +209,20 @@ internal class WebKMPlayerBackend internal constructor(
             return when (val fetched = fetchMediaObjectUrl(source.uri, headers)) {
                 is KMResult.Success -> {
                     if (closed) {
-                        revokeMediaObjectUrl(fetched.value)
+                        revokeMediaObjectUrl(fetched.value.url)
                         fail("released", "KMPlayer has been released")
                     } else if (generation != loadGeneration) {
-                        revokeMediaObjectUrl(fetched.value)
+                        revokeMediaObjectUrl(fetched.value.url)
                         fail("load-superseded", "Media load was superseded by a newer load")
                     } else {
-                        createdObjectUrls += fetched.value
+                        createdObjectUrls += fetched.value.url
                         fetched
                     }
                 }
                 is KMResult.Failure -> fetched
             }
         }
-        return KMResult.Success(source.uri)
+        return KMResult.Success(FetchedObjectUrl(url = source.uri, byteLength = null))
     }
 
     private suspend fun bufferRawStreamToObjectUrl(
@@ -226,23 +230,28 @@ internal class WebKMPlayerBackend internal constructor(
         mimeType: String?,
         generation: Long,
         createdObjectUrls: MutableList<String>,
-    ): KMResult<String> = try {
+    ): KMResult<FetchedObjectUrl> = try {
         val builder = createBlobUrlBuilder()
+        var totalBytes = 0L
         val reader = rawStream.open(offset = 0L, length = rawStream.contentLength)
         try {
             while (!closed && generation == loadGeneration) {
                 val chunk = reader.read(64 * 1024) ?: break
-                if (chunk.isNotEmpty()) builder.append(chunk)
+                if (chunk.isNotEmpty()) {
+                    builder.append(chunk)
+                    totalBytes += chunk.size
+                }
             }
         } finally {
             withContext(NonCancellable) {
                 reader.close()
             }
         }
+        val effectiveLength = totalBytes.takeIf { it > 0L } ?: rawStream.contentLength?.takeIf { it > 0L }
         when {
             closed -> fail("released", "KMPlayer has been released")
             generation != loadGeneration -> fail("load-superseded", "Media load was superseded by a newer load")
-            else -> finalizeBufferedObjectUrl(builder, mimeType, generation, createdObjectUrls)
+            else -> finalizeBufferedObjectUrl(builder, mimeType, effectiveLength, generation, createdObjectUrls)
         }
     } catch (cancelled: CancellationException) {
         throw cancelled
@@ -253,9 +262,10 @@ internal class WebKMPlayerBackend internal constructor(
     private fun finalizeBufferedObjectUrl(
         builder: BlobUrlBuilder,
         mimeType: String?,
+        byteLength: Long?,
         generation: Long,
         createdObjectUrls: MutableList<String>,
-    ): KMResult<String> {
+    ): KMResult<FetchedObjectUrl> {
         val objectUrl = builder.finish(mimeType)
         if (closed || generation != loadGeneration) {
             revokeMediaObjectUrl(objectUrl)
@@ -266,7 +276,7 @@ internal class WebKMPlayerBackend internal constructor(
             }
         }
         createdObjectUrls += objectUrl
-        return KMResult.Success(objectUrl)
+        return KMResult.Success(FetchedObjectUrl(url = objectUrl, byteLength = byteLength))
     }
 
     private fun emitLoadError(failure: KMResult.Failure): KMResult.Failure {
@@ -307,7 +317,13 @@ internal class WebKMPlayerBackend internal constructor(
             media.pause()
             if (media.seekable.isNotEmpty()) media.currentTime = 0.0
         }
-        mutableState.update { it.copy(mediaStatus = KMMediaStatus.Idle, playWhenReady = false) }
+        mutableState.update {
+            it.copy(
+                mediaStatus = KMMediaStatus.Idle,
+                playWhenReady = false,
+                audioInfo = null,
+            )
+        }
     }
 
     override fun seekTo(position: Duration): KMResult<Unit> = action {
@@ -552,6 +568,7 @@ internal class WebKMPlayerBackend internal constructor(
                 bufferedPosition = null,
                 isBuffering = true,
                 uri = source.uri,
+                audioInfo = null,
                 error = null,
             )
         }
@@ -735,6 +752,7 @@ internal class WebKMPlayerBackend internal constructor(
                 bufferedPosition = null,
                 isBuffering = true,
                 uri = source.uri,
+                audioInfo = null,
                 error = null,
             )
         }
@@ -805,13 +823,37 @@ internal class WebKMPlayerBackend internal constructor(
             requestedVolume = audio.volume * 100.0
             muted = audio.muted
         }
+        val durationMs = duration?.let { seconds -> (seconds * 1000.0).roundToLong() }
+        val activeHls = if (isMergedMode) audioHls else hls
+        val hlsStats = activeHls?.currentStats()
+        val audioSrc = currentSource?.let { if (it.isMerged) it.mergedAudio else it }
+        val mime = audioSrc?.mimeType?.takeUnless(::isManifestMimeType)
+        val codec = normalizeAudioCodecName(mime, hlsStats?.codec, audioSrc?.uri)
+        val hlsBitrate = hlsStats?.bitrateBps
+        val resolvedBitrate = when {
+            hlsBitrate != null -> KMResolvedBitrate(hlsBitrate, estimated = false)
+            else -> KMResolvedBitrate(estimateBitrateFromSizeBps(currentAudioByteLength, durationMs), estimated = true)
+        }
+        val bitrateBps = resolvedBitrate.bitrateBps
+        val estimated = resolvedBitrate.estimated
+        val audioInfo = if (bitrateBps != null || codec != null || mime != null) {
+            KMAudioStreamInfo(
+                bitrateBps = bitrateBps,
+                bitrateEstimated = bitrateBps != null && estimated,
+                codec = codec,
+                mimeType = mime,
+            )
+        } else {
+            null
+        }
+        val bandwidth = hlsStats?.bandwidthEstimateBps
         mutableState.update {
             it.copy(
                 position = (audio.currentTime.coerceAtLeast(0.0) * 1000.0).roundToLong().milliseconds,
                 bufferedPosition = bufferedEnd?.let { seconds ->
                     (seconds * 1000.0).roundToLong().milliseconds
                 },
-                duration = duration?.let { seconds -> (seconds * 1000.0).roundToLong().milliseconds },
+                duration = durationMs?.milliseconds,
                 volume = requestedVolume,
                 muted = muted,
                 speed = audio.playbackRate,
@@ -819,6 +861,8 @@ internal class WebKMPlayerBackend internal constructor(
                 videoWidth = video?.videoWidth?.takeIf { width -> width > 0 },
                 videoHeight = video?.videoHeight?.takeIf { height -> height > 0 },
                 isLive = audio.duration.isInfinite(),
+                audioInfo = audioInfo ?: it.audioInfo,
+                estimatedBandwidthBps = bandwidth ?: it.estimatedBandwidthBps,
             )
         }
     }

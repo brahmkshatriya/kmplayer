@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalAtomicApi::class)
 
 package dev.brahmkshatriya.kmplayer.internal
 
@@ -9,6 +9,7 @@ import dev.brahmkshatriya.kmplayer.KMByteReader
 import dev.brahmkshatriya.kmplayer.KMByteStream
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzer
 import dev.brahmkshatriya.kmplayer.KMAudioAnalyzerConfig
+import dev.brahmkshatriya.kmplayer.KMAudioStreamInfo
 import dev.brahmkshatriya.kmplayer.KMMediaSource
 import dev.brahmkshatriya.kmplayer.KMMediaStatus
 import dev.brahmkshatriya.kmplayer.KMPlayerCapabilities
@@ -18,15 +19,16 @@ import dev.brahmkshatriya.kmplayer.KMPlayerEvent
 import dev.brahmkshatriya.kmplayer.KMPlayerState
 import dev.brahmkshatriya.kmplayer.KMResult
 import dev.brahmkshatriya.kmplayer.KMVideoScale
+import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_AUDIO_INFO
 import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_BUFFERING
 import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_ENDED
 import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_ERROR
 import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_NONE
 import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_READY
 import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_TITLE
-import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_SPECTRUM
-import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_set_spectrum
-import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_copy_spectrum
+import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_audio_info
+import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_audio_info
+import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_set_pcm_callback
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_has_hls
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_init
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_create
@@ -51,6 +53,7 @@ import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_set_speed
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_set_video_enabled
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_set_volume
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_stop
+import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_wake_poll
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_raw_callbacks
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointer
@@ -59,7 +62,6 @@ import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.FloatVar
 import kotlinx.cinterop.IntVar
-import kotlinx.cinterop.LongVar
 import kotlinx.cinterop.MemScope
 import kotlinx.cinterop.StableRef
 import kotlinx.cinterop.UByteVar
@@ -77,13 +79,14 @@ import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import platform.posix.memcpy
+import platform.posix.stat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -94,6 +97,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
@@ -114,28 +120,39 @@ internal class GStreamerKMPlayerBackend(
     private val mutableState = MutableStateFlow(KMPlayerState())
     private val mutableEvents = MutableSharedFlow<KMPlayerEvent>(extraBufferCapacity = 16)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var closed = false
-    private var analyzer: KMGstreamerSpectrumAnalyzer? = null
-    private val spectrumGeneration = MutableStateFlow(0)
-    private class PendingSpectrum(
-        val runningTimeUs: Long, val sampleRate: Int, val bands: FloatArray, val peak: Float?,
-    )
-    // Only the bus worker accesses queued frames. Controls invalidate them by generation.
-    private val pendingSpectrum = ArrayDeque<PendingSpectrum>()
+    private val playbackClock = KMGstPlaybackClock(handle, mutableState)
+    private val closedFlag = AtomicBoolean(false)
+    private val closed: Boolean
+        get() = closedFlag.load()
+    private var analyzer: KMPcmSpectrumAnalyzer? = null
+    private var pcmBridgeRef: StableRef<NativeGstPcmBridge>? = null
+    @Volatile private var activeRawBridges: List<NativeGstRawBridge> = emptyList()
+    @Volatile private var currentAudioUri: String? = null
+    @Volatile private var currentAudioMimeType: String? = null
+    @Volatile private var currentKnownByteLength: Long? = null
 
     override fun createAudioAnalyzer(config: KMAudioAnalyzerConfig): KMResult<KMAudioAnalyzer> {
         if (closed) return failure("released", "KMPlayer has been released")
         if (analyzer != null) return failure("audio-analyzer-active", "Close the existing analyzer first")
-        if (config.includeWaveform) return failure("audio-analysis-unavailable", "The GStreamer spectrum filter does not expose waveform samples")
-        if (kmplayer_gst_player_set_spectrum(handle, config.fftSize / 2, config.updateRateHz) == 0) {
-            return failure("audio-analysis-unavailable", "GStreamer's spectrum plugin is not installed")
+        lateinit var created: KMPcmSpectrumAnalyzer
+        var bridgeRef: StableRef<NativeGstPcmBridge>? = null
+        created = KMPcmSpectrumAnalyzer(config, frameClock = playbackClock) {
+            kmplayer_gst_player_set_pcm_callback(handle, null, null)
+            bridgeRef?.dispose()
+            if (pcmBridgeRef == bridgeRef) pcmBridgeRef = null
+            if (analyzer === created) analyzer = null
         }
-        val created = KMGstreamerSpectrumAnalyzer(config) {
-            kmplayer_gst_player_set_spectrum(handle, 0, 0)
-            analyzer = null
-            spectrumGeneration.update { it + 1 }
+        val bridge = NativeGstPcmBridge(created, playbackClock)
+        val ref = StableRef.create(bridge)
+        bridgeRef = ref
+        if (kmplayer_gst_player_set_pcm_callback(handle, staticCFunction(::gstPcmCallback), ref.asCPointer()) == 0) {
+            ref.dispose()
+            created.close()
+            return failure("audio-analysis-unavailable", "Unable to attach GStreamer PCM tap")
         }
         analyzer = created
+        pcmBridgeRef = ref
+        playbackClock.notifyChanged()
         return KMResult.Success(created)
     }
 
@@ -145,11 +162,12 @@ internal class GStreamerKMPlayerBackend(
         backend = KMBackendKind.GStreamer,
         video = videoAllowed,
         hls = hls,
+        dash = true,
         nativeVideoSurface = videoAllowed,
     )
 
     internal val pipelineHandle: ULong
-        get() = kmplayer_gst_player_pipeline(handle)
+        get() = if (closed) 0uL else kmplayer_gst_player_pipeline(handle)
 
     internal fun renderBgra(
         pixels: COpaquePointer,
@@ -157,27 +175,24 @@ internal class GStreamerKMPlayerBackend(
         height: Int,
         stride: Int,
         scale: KMVideoScale,
-    ): Boolean = kmplayer_gst_player_render_bgra(
-        handle,
-        pixels,
-        width,
-        height,
-        stride,
-        scale.ordinal,
-    ) != 0
+    ): Boolean {
+        if (closed) return false
+        return kmplayer_gst_player_render_bgra(
+            handle,
+            pixels,
+            width,
+            height,
+            stride,
+            scale.ordinal,
+        ) != 0
+    }
 
     private val pollingJob: Job = scope.launch {
         var lastProgress = TimeSource.Monotonic.markNow()
-        var generation = spectrumGeneration.value
         while (isActive && !closed) {
-            val currentGeneration = spectrumGeneration.value
-            if (currentGeneration != generation) {
-                pendingSpectrum.clear()
-                generation = currentGeneration
-            }
-            // Wait on the bus so spectrum messages can wake the worker immediately.
             val progressWaitMs = (PROGRESS_REFRESH_MS - lastProgress.elapsedNow().inWholeMilliseconds).coerceAtLeast(0L)
-            pollEvents(minOf(progressWaitMs, publishDueSpectrum(generation)).toUInt(), generation)
+            pollEvents(progressWaitMs.toUInt())
+            if (!isActive || closed) break
             if (lastProgress.elapsedNow().inWholeMilliseconds >= PROGRESS_REFRESH_MS) {
                 refreshProgress()
                 lastProgress = TimeSource.Monotonic.markNow()
@@ -188,13 +203,16 @@ internal class GStreamerKMPlayerBackend(
     override suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> = memScoped {
         if (closed) return@memScoped failure("released", "KMPlayer has been released")
         clearSpectrum()
+        abortActiveRawBridges()
         val readyFlag = if (playWhenReady) 1 else 0
         val ok = when {
             source.isMerged -> {
                 val audioSrc = requireNotNull(source.mergedAudio)
                 val videoSrc = requireNotNull(source.mergedVideo)
-                val audioRawRef = audioSrc.rawStream?.let { StableRef.create(NativeGstRawBridge(it)) }
-                val videoRawRef = videoSrc.rawStream?.let { StableRef.create(NativeGstRawBridge(it)) }
+                val audioBridge = audioSrc.rawStream?.let(::NativeGstRawBridge)
+                val videoBridge = videoSrc.rawStream?.let(::NativeGstRawBridge)
+                val audioRawRef = audioBridge?.let { StableRef.create(it) }
+                val videoRawRef = videoBridge?.let { StableRef.create(it) }
                 val audioRawStruct = audioRawRef?.let { ref ->
                     alloc<kmplayer_gst_raw_callbacks>().also { cb ->
                         fillGstRawCallbacks(cb, requireNotNull(audioSrc.rawStream), ref)
@@ -224,18 +242,23 @@ internal class GStreamerKMPlayerBackend(
                 if (loaded == 0) {
                     audioRawRef?.let { runCatching { it.get().close() }; it.dispose() }
                     videoRawRef?.let { runCatching { it.get().close() }; it.dispose() }
+                } else {
+                    activeRawBridges = listOfNotNull(audioBridge, videoBridge)
                 }
                 loaded
             }
             source.isRaw -> {
                 val stream = requireNotNull(source.rawStream)
-                val ref = StableRef.create(NativeGstRawBridge(stream))
+                val bridge = NativeGstRawBridge(stream)
+                val ref = StableRef.create(bridge)
                 val cb = alloc<kmplayer_gst_raw_callbacks>()
                 fillGstRawCallbacks(cb, stream, ref)
                 val loaded = kmplayer_gst_player_load_raw(handle, cb.ptr, readyFlag)
                 if (loaded == 0) {
                     runCatching { ref.get().close() }
                     ref.dispose()
+                } else {
+                    activeRawBridges = listOf(bridge)
                 }
                 loaded
             }
@@ -255,6 +278,11 @@ internal class GStreamerKMPlayerBackend(
             }
         }
         if (ok == 0) return@memScoped failure("gstreamer-load", "GStreamer rejected the media source")
+        val audioSource = if (source.isMerged) source.mergedAudio else source
+        currentAudioUri = audioSource?.uri ?: source.uri
+        currentAudioMimeType = (audioSource?.mimeType ?: source.mimeType)?.takeUnless(::isManifestMimeType)
+        currentKnownByteLength = audioSource?.rawStream?.contentLength?.takeIf { it > 0L }
+            ?: resolveLinuxFileSize(currentAudioUri)
         val previous = mutableState.value
         mutableState.value = KMPlayerState(
             mediaStatus = KMMediaStatus.Opening,
@@ -264,6 +292,7 @@ internal class GStreamerKMPlayerBackend(
             muted = previous.muted,
             uri = source.uri,
         )
+        playbackClock.notifyChanged()
         KMResult.Success(Unit)
     }
 
@@ -284,13 +313,19 @@ internal class GStreamerKMPlayerBackend(
     override fun play(): KMResult<Unit> = nativeAction("gstreamer-play") {
         kmplayer_gst_player_play(handle)
     }.also { result ->
-        if (result is KMResult.Success) mutableState.update { it.copy(playWhenReady = true) }
+        if (result is KMResult.Success) {
+            mutableState.update { it.copy(playWhenReady = true) }
+            playbackClock.notifyChanged()
+        }
     }
 
     override fun pause(): KMResult<Unit> = nativeAction("gstreamer-pause") {
         kmplayer_gst_player_pause(handle)
     }.also { result ->
-        if (result is KMResult.Success) mutableState.update { it.copy(playWhenReady = false) }
+        if (result is KMResult.Success) {
+            mutableState.update { it.copy(playWhenReady = false) }
+            playbackClock.notifyChanged()
+        }
     }
 
     override fun stop(): KMResult<Unit> = nativeAction("gstreamer-stop") {
@@ -298,7 +333,18 @@ internal class GStreamerKMPlayerBackend(
         kmplayer_gst_player_stop(handle)
     }.also { result ->
         if (result is KMResult.Success) {
-            mutableState.update { it.copy(mediaStatus = KMMediaStatus.Idle, playWhenReady = false, isBuffering = false) }
+            currentAudioUri = null
+            currentAudioMimeType = null
+            currentKnownByteLength = null
+            mutableState.update {
+                it.copy(
+                    mediaStatus = KMMediaStatus.Idle,
+                    playWhenReady = false,
+                    isBuffering = false,
+                    audioInfo = null,
+                )
+            }
+            playbackClock.notifyChanged()
         }
     }
 
@@ -335,7 +381,10 @@ internal class GStreamerKMPlayerBackend(
             clearSpectrum()
             kmplayer_gst_player_set_speed(handle, speed)
         }.also { result ->
-            if (result is KMResult.Success) mutableState.update { it.copy(speed = speed) }
+            if (result is KMResult.Success) {
+                mutableState.update { it.copy(speed = speed) }
+                playbackClock.notifyChanged()
+            }
         }
     }
 
@@ -347,13 +396,35 @@ internal class GStreamerKMPlayerBackend(
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
-        analyzer?.close()
-        runBlocking { pollingJob.cancelAndJoin() }
-        scope.cancel()
-        kmplayer_gst_player_destroy(handle)
-        mutableState.update { it.copy(mediaStatus = KMMediaStatus.Released, playWhenReady = false, isBuffering = false) }
+        if (!closedFlag.compareAndSet(expectedValue = false, newValue = true)) return
+        val activeAnalyzer = analyzer
+        analyzer = null
+        playbackClock.close()
+        activeAnalyzer?.close()
+        kmplayer_gst_player_set_pcm_callback(handle, null, null)
+        kmplayer_gst_player_wake_poll(handle)
+        abortActiveRawBridges()
+        pollingJob.cancel()
+        mutableState.update {
+            it.copy(mediaStatus = KMMediaStatus.Released, playWhenReady = false, isBuffering = false)
+        }
+        // Defer native handle destruction onto an independent IO coroutine so close() never blocks
+        // or deadlocks a caller's dispatcher while waiting for the polling/analyzer tasks to exit.
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                activeAnalyzer?.awaitClosed()
+                pollingJob.join()
+                scope.cancel()
+            } finally {
+                kmplayer_gst_player_destroy(handle)
+            }
+        }
+    }
+
+    private fun abortActiveRawBridges() {
+        val bridges = activeRawBridges
+        activeRawBridges = emptyList()
+        bridges.forEach(NativeGstRawBridge::abort)
     }
 
     private fun nativeAction(code: String, block: () -> Int): KMResult<Unit> {
@@ -366,40 +437,106 @@ internal class GStreamerKMPlayerBackend(
         val duration = kmplayer_gst_player_duration_ms(handle)
         val buffered = kmplayer_gst_player_buffered_end_ms(handle)
         val seekable = kmplayer_gst_player_is_seekable(handle) != 0
+        val resolvedDuration = duration.takeIf { it >= 0L }
+        val audioInfo = queryAudioInfo(resolvedDuration)
         mutableState.update {
             it.copy(
                 position = position.coerceAtLeast(0L).milliseconds,
                 bufferedPosition = buffered.takeIf { value -> value >= 0L }?.milliseconds,
-                duration = duration.takeIf { value -> value >= 0L }?.milliseconds,
+                duration = resolvedDuration?.milliseconds,
                 seekable = seekable,
                 isLive = duration < 0L && it.mediaStatus == KMMediaStatus.Ready,
+                audioInfo = audioInfo ?: it.audioInfo,
             )
         }
     }
 
+    private fun queryAudioInfo(durationMs: Long?): KMAudioStreamInfo? = memScoped {
+        val native = alloc<kmplayer_gst_audio_info>()
+        val hasNative = kmplayer_gst_player_audio_info(handle, native.ptr) != 0
+        val rawCodec = if (hasNative) native.codec.toKString().takeIf(String::isNotBlank) else null
+        val mime = currentAudioMimeType
+        val codec = normalizeAudioCodecName(mime, rawCodec, currentAudioUri)
+        val sampleRate = if (hasNative) native.sample_rate_hz.takeIf { it > 0 } else null
+        val channels = if (hasNative) native.channel_count.takeIf { it > 0 } else null
+        val lossless = isLosslessAudioCodec(codec, mime)
+        val bitDepth = if (hasNative && lossless) native.bit_depth.takeIf { it > 0 } else null
+        val exactBitrate = if (hasNative) native.bitrate_bps.takeIf { it > 0 } else null
+        val resolvedBitrate = when {
+            codec == "WAV" && sampleRate != null && channels != null && bitDepth != null -> {
+                KMResolvedBitrate(
+                    bitrateBps = (sampleRate.toLong() * channels.toLong() * bitDepth.toLong())
+                        .takeIf { it in 8_000L..100_000_000L }?.toInt(),
+                    estimated = false,
+                )
+            }
+            exactBitrate != null -> KMResolvedBitrate(exactBitrate, estimated = false)
+            else -> KMResolvedBitrate(estimateBitrateFromSizeBps(currentKnownByteLength, durationMs), estimated = true)
+        }
+        val bitrateBps = resolvedBitrate.bitrateBps
+        val estimated = resolvedBitrate.estimated
+        if (bitrateBps == null && sampleRate == null && bitDepth == null && codec == null && mime == null) {
+            return@memScoped null
+        }
+        KMAudioStreamInfo(
+            bitrateBps = bitrateBps,
+            bitrateEstimated = bitrateBps != null && estimated,
+            sampleRateHz = sampleRate,
+            bitDepth = bitDepth,
+            channelCount = channels,
+            codec = codec,
+            mimeType = mime,
+        )
+    }
+
+    private fun resolveLinuxFileSize(uri: String?): Long? {
+        if (uri.isNullOrBlank()) return null
+        val path = when {
+            uri.startsWith("file://", ignoreCase = true) -> decodeFileUriPath(uri.removePrefix("file://"))
+            uri.startsWith("/") -> uri
+            else -> return null
+        }
+        if (path.isBlank()) return null
+        return memScoped {
+            val st = alloc<stat>()
+            if (stat(path, st.ptr) == 0 && st.st_size > 0L) st.st_size else null
+        }
+    }
+
+    private fun decodeFileUriPath(rawPath: String): String {
+        val clean = rawPath.substringBefore('?').substringBefore('#')
+        if ('%' !in clean) return clean
+        val bytes = ByteArray(clean.length)
+        var outIndex = 0
+        var i = 0
+        while (i < clean.length) {
+            val c = clean[i]
+            if (c == '%' && i + 2 < clean.length) {
+                val hi = clean[i + 1].digitToIntOrNull(16)
+                val lo = clean[i + 2].digitToIntOrNull(16)
+                if (hi != null && lo != null) {
+                    bytes[outIndex++] = ((hi shl 4) or lo).toByte()
+                    i += 3
+                    continue
+                }
+            }
+            val encoded = c.toString().encodeToByteArray()
+            for (b in encoded) {
+                if (outIndex < bytes.size) bytes[outIndex++] = b
+            }
+            i++
+        }
+        return bytes.decodeToString(0, outIndex)
+    }
+
     private fun clearSpectrum() {
-        spectrumGeneration.update { it + 1 }
-        analyzer?.clear()
+        playbackClock.onDiscontinuity()
+        analyzer?.reset()
     }
 
-    private fun publishDueSpectrum(generation: Int): Long {
-        if (pendingSpectrum.isEmpty() || !mutableState.value.isPlaying) return Long.MAX_VALUE
-        val runningTimeUs = kmplayer_gst_player_running_time_us(handle)
-        if (runningTimeUs < 0) return Long.MAX_VALUE
-        var due: PendingSpectrum? = null
-        while (pendingSpectrum.firstOrNull()?.let { it.runningTimeUs <= runningTimeUs } == true) {
-            due = pendingSpectrum.removeFirst()
-        }
-        if (due != null && generation == spectrumGeneration.value) {
-            analyzer?.publish(due.sampleRate, due.bands, due.peak)
-        }
-        val next = pendingSpectrum.firstOrNull() ?: return Long.MAX_VALUE
-        // Round up for the bus's millisecond timeout, avoiding a busy loop near a sample.
-        return (next.runningTimeUs - runningTimeUs + 999L) / 1_000L
-    }
-
-    private fun pollEvents(timeoutMs: UInt, generation: Int) {
+    private fun pollEvents(timeoutMs: UInt) {
         repeat(16) { index ->
+            if (closed) return
             val message = ByteArray(2048)
             val event = memScoped {
                 val value = alloc<IntVar>()
@@ -417,12 +554,13 @@ internal class GStreamerKMPlayerBackend(
             if (event.first == KMPLAYER_GST_EVENT_NONE.toInt()) return
 
             when (event.first) {
-                KMPLAYER_GST_EVENT_SPECTRUM.toInt() -> handleSpectrumEvent(generation)
                 KMPLAYER_GST_EVENT_READY.toInt() -> {
                     val position = kmplayer_gst_player_position_ms(handle)
                     val duration = kmplayer_gst_player_duration_ms(handle)
                     val buffered = kmplayer_gst_player_buffered_end_ms(handle)
                     val seekable = kmplayer_gst_player_is_seekable(handle) != 0
+                    val resolvedDuration = duration.takeIf { it >= 0L }
+                    val audioInfo = queryAudioInfo(resolvedDuration)
                     mutableState.update {
                         it.copy(
                             mediaStatus = KMMediaStatus.Ready,
@@ -430,24 +568,40 @@ internal class GStreamerKMPlayerBackend(
                             error = null,
                             position = position.coerceAtLeast(0L).milliseconds,
                             bufferedPosition = buffered.takeIf { value -> value >= 0L }?.milliseconds,
-                            duration = duration.takeIf { value -> value >= 0L }?.milliseconds,
+                            duration = resolvedDuration?.milliseconds,
                             seekable = seekable,
                             isLive = duration < 0L,
+                            audioInfo = audioInfo ?: it.audioInfo,
                         )
                     }
+                    playbackClock.notifyChanged()
                     mutableEvents.tryEmit(KMPlayerEvent.MediaLoaded)
                 }
                 KMPLAYER_GST_EVENT_ENDED.toInt() -> {
                     mutableState.update { it.copy(mediaStatus = KMMediaStatus.Ended, playWhenReady = false, isBuffering = false) }
+                    playbackClock.notifyChanged()
                     mutableEvents.tryEmit(KMPlayerEvent.MediaEnded)
                 }
                 KMPLAYER_GST_EVENT_ERROR.toInt() -> handleErrorEvent(message)
                 KMPLAYER_GST_EVENT_BUFFERING.toInt() -> {
                     mutableState.update { it.copy(isBuffering = event.second < 100) }
+                    playbackClock.notifyChanged()
                 }
                 KMPLAYER_GST_EVENT_TITLE.toInt() -> {
                     val title = message.usePinned { it.addressOf(0).toKString() }
-                    mutableState.update { it.copy(title = title.takeIf(String::isNotBlank)) }
+                    val audioInfo = queryAudioInfo(mutableState.value.duration?.inWholeMilliseconds)
+                    mutableState.update {
+                        it.copy(
+                            title = title.takeIf(String::isNotBlank),
+                            audioInfo = audioInfo ?: it.audioInfo,
+                        )
+                    }
+                }
+                KMPLAYER_GST_EVENT_AUDIO_INFO.toInt() -> {
+                    val audioInfo = queryAudioInfo(mutableState.value.duration?.inWholeMilliseconds)
+                    if (audioInfo != null) {
+                        mutableState.update { it.copy(audioInfo = audioInfo) }
+                    }
                 }
             }
         }
@@ -465,40 +619,105 @@ internal class GStreamerKMPlayerBackend(
                 error = error,
             )
         }
+        playbackClock.notifyChanged()
         mutableEvents.tryEmit(KMPlayerEvent.PlaybackError(error))
-    }
-
-    private fun handleSpectrumEvent(generation: Int) {
-        val active = analyzer ?: return
-        if (generation != spectrumGeneration.value) return
-        val bins = FloatArray(active.bandCount)
-        val sample = memScoped {
-            val sampleRate = alloc<IntVar>()
-            val runningTimeUs = alloc<LongVar>()
-            val peak = alloc<FloatVar>()
-            val count = bins.usePinned { pinned ->
-                kmplayer_gst_player_copy_spectrum(
-                    handle, pinned.addressOf(0), bins.size, sampleRate.ptr, runningTimeUs.ptr, peak.ptr,
-                )
-            }
-            if (count == bins.size) {
-                PendingSpectrum(runningTimeUs.value, sampleRate.value, bins, peak.value.takeIf(Float::isFinite))
-            } else null
-        }
-        if (sample == null || generation != spectrumGeneration.value) return
-        if (sample.runningTimeUs < 0) {
-            active.publish(sample.sampleRate, sample.bands, sample.peak)
-            return
-        }
-        // A flushing seek can reset the pipeline clock; discard earlier samples.
-        if (pendingSpectrum.lastOrNull()?.let { it.runningTimeUs > sample.runningTimeUs } == true) {
-            pendingSpectrum.clear()
-        }
-        pendingSpectrum.addLast(sample)
     }
 
     private fun failure(code: String, message: String): KMResult.Failure =
         KMResult.Failure(KMPlayerError(code, message))
+}
+
+private class KMGstPlaybackClock(
+    private val handle: CPointer<kmplayer_gst_player>,
+    private val stateFlow: StateFlow<KMPlayerState>,
+) : KMPcmFrameClock {
+    private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
+    @Volatile private var clockGeneration = 0
+    @Volatile private var closed = false
+
+    fun currentGeneration(): Int = clockGeneration
+
+    fun notifyChanged() {
+        wakeSignal.trySend(Unit)
+    }
+
+    fun onDiscontinuity() {
+        clockGeneration++
+        wakeSignal.trySend(Unit)
+    }
+
+    fun close() {
+        closed = true
+        wakeSignal.close()
+    }
+
+    override fun currentState(): KMPcmClockState {
+        if (closed) {
+            return KMPcmClockState(clockGeneration, positionUs = null, playing = false, speed = 1f)
+        }
+        val snapshot = stateFlow.value
+        val runningTimeUs = kmplayer_gst_player_running_time_us(handle).takeIf { it >= 0L }
+        return KMPcmClockState(
+            clockGeneration = clockGeneration,
+            positionUs = runningTimeUs,
+            playing = snapshot.isPlaying,
+            speed = snapshot.speed.toFloat().takeIf { it.isFinite() && it > 0.05f } ?: 1f,
+        )
+    }
+
+    override suspend fun awaitChange() {
+        wakeSignal.receiveCatching()
+    }
+}
+
+private class NativeGstPcmBridge(
+    private val analyzer: KMPcmSpectrumAnalyzer,
+    private val clock: KMGstPlaybackClock,
+) {
+    private var lastRunningTimeUs = Long.MIN_VALUE
+
+    fun onSamples(
+        monoSamples: CPointer<FloatVar>,
+        frameCount: Int,
+        sampleRateHz: Int,
+        runningTimeUs: Long,
+    ) {
+        if (frameCount <= 0 || sampleRateHz <= 0) return
+        val ptsUs = if (runningTimeUs >= 0L) runningTimeUs else Long.MIN_VALUE
+        if (ptsUs != Long.MIN_VALUE && lastRunningTimeUs != Long.MIN_VALUE && ptsUs + 50_000L < lastRunningTimeUs) {
+            clock.onDiscontinuity()
+            analyzer.reset()
+        }
+        if (ptsUs != Long.MIN_VALUE) {
+            lastRunningTimeUs = ptsUs
+        }
+        val copy = FloatArray(frameCount)
+        copy.usePinned { pinned ->
+            memcpy(pinned.addressOf(0), monoSamples, (frameCount * Float.SIZE_BYTES).convert())
+        }
+        analyzer.offerOwned(
+            samples = copy,
+            sampleRateHz = sampleRateHz,
+            startPtsUs = ptsUs,
+            clockGeneration = clock.currentGeneration(),
+        )
+    }
+}
+
+private fun gstPcmCallback(
+    userData: COpaquePointer?,
+    monoSamples: CPointer<FloatVar>?,
+    frameCount: Int,
+    sampleRateHz: Int,
+    runningTimeUs: Long,
+) {
+    if (userData == null || monoSamples == null || frameCount <= 0 || sampleRateHz <= 0) return
+    userData.asStableRef<NativeGstPcmBridge>().get().onSamples(
+        monoSamples = monoSamples,
+        frameCount = frameCount,
+        sampleRateHz = sampleRateHz,
+        runningTimeUs = runningTimeUs,
+    )
 }
 
 internal class NativeGstRawBridge(
@@ -508,14 +727,33 @@ internal class NativeGstRawBridge(
     private var buffered: ByteArray? = null
     private var bufferedOffset: Int = 0
     private var currentOffset: Long = 0L
+    @Volatile private var aborted: Boolean = false
+    @Volatile private var inFlightJob: Job? = null
+
+    fun abort() {
+        aborted = true
+        inFlightJob?.cancel()
+    }
+
+    private fun <T> runInterruptibleIo(block: suspend () -> T): T = runBlocking {
+        val currentJob = coroutineContext[Job]
+        inFlightJob = currentJob
+        try {
+            if (aborted) throw IllegalStateException("Raw stream bridge aborted")
+            block()
+        } finally {
+            if (inFlightJob === currentJob) inFlightJob = null
+        }
+    }
 
     fun readInto(dst: CPointer<UByteVar>, maxBytes: Int): Int {
-        if (maxBytes <= 0) return 0
+        if (maxBytes <= 0 || aborted) return 0
         return try {
             var chunk = buffered
             while (chunk == null || bufferedOffset >= chunk.size) {
-                val active = reader ?: runBlocking { stream.open(offset = currentOffset, length = null) }.also { reader = it }
-                val next = runBlocking { active.read(maxBytes.coerceIn(4096, 64 * 1024)) } ?: return 0
+                if (aborted) return 0
+                val active = reader ?: runInterruptibleIo { stream.open(offset = currentOffset, length = null) }.also { reader = it }
+                val next = runInterruptibleIo { active.read(maxBytes.coerceIn(4096, 64 * 1024)) } ?: return 0
                 if (next.isEmpty()) continue
                 chunk = next
                 buffered = next
@@ -533,12 +771,12 @@ internal class NativeGstRawBridge(
             }
             toCopy
         } catch (_: Throwable) {
-            -1
+            if (aborted) 0 else -1
         }
     }
 
     fun seekTo(offset: Long): Int {
-        if (!stream.seekable || offset < 0L) return 0
+        if (aborted || !stream.seekable || offset < 0L) return 0
         val total = stream.contentLength
         if (total != null && offset > total) return 0
         return try {
@@ -546,8 +784,8 @@ internal class NativeGstRawBridge(
             reader = null
             buffered = null
             bufferedOffset = 0
-            if (old != null) runBlocking { runCatching { old.close() } }
-            reader = runBlocking { stream.open(offset = offset, length = null) }
+            if (old != null) runInterruptibleIo { runCatching { old.close() } }
+            reader = runInterruptibleIo { stream.open(offset = offset, length = null) }
             currentOffset = offset
             1
         } catch (_: Throwable) {
@@ -556,6 +794,8 @@ internal class NativeGstRawBridge(
     }
 
     fun close() {
+        aborted = true
+        inFlightJob?.cancel()
         val old = reader
         reader = null
         buffered = null

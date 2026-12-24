@@ -45,7 +45,7 @@ internal class JvmGStreamerKMPlayerBackend(
     override val state: StateFlow<KMPlayerState> = mutableState.asStateFlow()
     override val events: SharedFlow<KMPlayerEvent> = mutableEvents.asSharedFlow()
     override val capabilities: KMPlayerCapabilities = KMPlayerCapabilities(
-        backend = KMBackendKind.GStreamer, hls = hls, video = videoAllowed,
+        backend = KMBackendKind.GStreamer, hls = hls, dash = true, video = videoAllowed,
         nativeVideoSurface = videoAllowed,
     )
     @Volatile private var closed = false

@@ -497,6 +497,7 @@ kotlin {
         androidMain.dependencies {
             api("androidx.media3:media3-exoplayer:$media3Version")
             api("androidx.media3:media3-exoplayer-hls:$media3Version")
+            api("androidx.media3:media3-exoplayer-dash:$media3Version")
             implementation("io.ktor:ktor-client-okhttp:3.6.0")
         }
 
@@ -518,12 +519,14 @@ kotlin {
             linuxArm64Main { kotlin.srcDir("src/linuxMain/kotlin"); dependencies { implementation("io.ktor:ktor-client-curl:3.6.0") } }
             mingwX64Main.dependencies { implementation("io.ktor:ktor-client-winhttp:3.6.0") }
         }
-        macosX64Main { kotlin.srcDir("src/macosMain/kotlin"); dependencies { implementation("io.ktor:ktor-client-darwin:3.6.0") } }
-        macosArm64Main { kotlin.srcDir("src/macosMain/kotlin"); dependencies { implementation("io.ktor:ktor-client-darwin:3.6.0") } }
-        val iosMain by creating {
+        val appleMain = create("appleMain") {
             dependsOn(commonMain.get())
             dependencies { implementation("io.ktor:ktor-client-darwin:3.6.0") }
         }
+        val macosMain = create("macosMain") { dependsOn(appleMain) }
+        macosX64Main { dependsOn(macosMain) }
+        macosArm64Main { dependsOn(macosMain) }
+        val iosMain = create("iosMain") { dependsOn(appleMain) }
         iosArm64Main { dependsOn(iosMain) }
         iosSimulatorArm64Main { dependsOn(iosMain) }
         iosX64Main { dependsOn(iosMain) }

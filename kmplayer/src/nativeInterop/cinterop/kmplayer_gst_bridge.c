@@ -8,12 +8,15 @@
 #include <string.h>
 #include <stdlib.h>
 
-#define KMPLAYER_LEVEL_HISTORY 64
+#define KMPLAYER_PCM_STACK_FRAMES 2048
 
 typedef struct {
-    GstClockTime running_time;
-    float peak;
-} kmplayer_gst_level;
+    kmplayer_gst_player *player;
+    GstSegment segment;
+    int has_segment;
+    int sample_rate;
+    int channels;
+} kmplayer_gst_pcm_tap;
 
 typedef struct {
     GMutex lock;
@@ -38,15 +41,11 @@ struct kmplayer_gst_player {
     GstElement *playbin;
     GstBus *bus;
     GstAppSink *video_sink;
-    GstElement *spectrum;
-    GstElement *level;
 
     GstElement *merged_pipeline;
     GstBus *merged_bus;
     GstElement *merged_volume;
     GstAppSink *merged_video_sink;
-    GstElement *merged_spectrum;
-    GstElement *merged_level;
     kmplayer_gst_header_bag merged_audio_headers;
     kmplayer_gst_header_bag merged_video_headers;
     kmplayer_gst_raw_source *merged_audio_raw;
@@ -54,16 +53,10 @@ struct kmplayer_gst_player {
     kmplayer_gst_source_config merged_audio_cfg;
     kmplayer_gst_source_config merged_video_cfg;
 
-    kmplayer_gst_level levels[KMPLAYER_LEVEL_HISTORY];
-    guint level_count;
-    guint next_level;
-    float spectrum_bands[4096];
-    int spectrum_band_count;
-    int spectrum_sample_rate;
-    int64_t spectrum_running_time_us;
-    float spectrum_peak;
-    int configured_spectrum_bands;
-    int configured_spectrum_rate_hz;
+    GMutex pcm_lock;
+    gint pcm_enabled;
+    kmplayer_gst_pcm_callback pcm_callback;
+    void *pcm_user_data;
 
     GstSample *last_sample;
     double speed;
@@ -74,9 +67,35 @@ struct kmplayer_gst_player {
     kmplayer_gst_header_bag playbin_headers;
     kmplayer_gst_raw_source *playbin_raw;
     GMutex bus_lock;
+    GMutex audio_info_lock;
+    int audio_bitrate_bps;
+    int audio_sample_rate_hz;
+    int audio_bit_depth;
+    int audio_channel_count;
+    char audio_codec[128];
     gulong source_setup_handler;
     gulong deep_element_handler;
 };
+
+static void kmplayer_gst_reset_audio_info(kmplayer_gst_player *player) {
+    if (!player) return;
+    g_mutex_lock(&player->audio_info_lock);
+    player->audio_bitrate_bps = 0;
+    player->audio_sample_rate_hz = 0;
+    player->audio_bit_depth = 0;
+    player->audio_channel_count = 0;
+    player->audio_codec[0] = '\0';
+    g_mutex_unlock(&player->audio_info_lock);
+}
+
+static int kmplayer_gst_format_bit_depth(const char *fmt) {
+    if (!fmt || !fmt[0]) return 0;
+    if (strncmp(fmt, "S8", 2) == 0 || strncmp(fmt, "U8", 2) == 0) return 8;
+    if (strncmp(fmt, "S16", 3) == 0 || strncmp(fmt, "U16", 3) == 0) return 16;
+    if (strncmp(fmt, "S24", 3) == 0 || strncmp(fmt, "U24", 3) == 0) return 24;
+    if (strncmp(fmt, "S32", 3) == 0 || strncmp(fmt, "U32", 3) == 0 || strncmp(fmt, "F32", 3) == 0) return 32;
+    return 0;
+}
 
 static GstElement *kmplayer_active_pipeline(kmplayer_gst_player *player) {
     return player->merged_pipeline ? player->merged_pipeline : player->playbin;
@@ -92,14 +111,6 @@ static GstBus *kmplayer_active_bus_ref(kmplayer_gst_player *player) {
 
 static GstAppSink *kmplayer_active_video_sink(kmplayer_gst_player *player) {
     return player->merged_pipeline ? player->merged_video_sink : player->video_sink;
-}
-
-static GstElement *kmplayer_active_spectrum(kmplayer_gst_player *player) {
-    return player->merged_pipeline ? player->merged_spectrum : player->spectrum;
-}
-
-static GstElement *kmplayer_active_level(kmplayer_gst_player *player) {
-    return player->merged_pipeline ? player->merged_level : player->level;
 }
 
 static void kmplayer_copy_message(char *destination, size_t size, const char *source) {
@@ -223,6 +234,13 @@ static kmplayer_gst_raw_source *kmplayer_raw_source_create(const kmplayer_gst_ra
     src->destroyed = 0;
     g_mutex_init(&src->lock);
     return src;
+}
+
+static void kmplayer_raw_source_mark_destroyed(kmplayer_gst_raw_source *src) {
+    if (!src) return;
+    g_mutex_lock(&src->lock);
+    src->destroyed = 1;
+    g_mutex_unlock(&src->lock);
 }
 
 static void kmplayer_raw_source_free(kmplayer_gst_raw_source *src, int call_destroy) {
@@ -385,64 +403,168 @@ static void kmplayer_gst_video_pad_added(GstElement *decodebin, GstPad *pad, gpo
     kmplayer_gst_link_matching_pad(decodebin, pad, data, "video/");
 }
 
-static GstElement *kmplayer_gst_create_analysis_filter(GstElement **out_spectrum, GstElement **out_level) {
-    if (out_spectrum) *out_spectrum = NULL;
-    if (out_level) *out_level = NULL;
-    GstElement *spectrum = gst_element_factory_make("spectrum", NULL);
-    if (!spectrum) return NULL;
-    gst_object_ref_sink(spectrum);
-    if (out_spectrum) *out_spectrum = spectrum;
-    g_object_set(spectrum, "post-messages", FALSE, "message-phase", FALSE, "threshold", -120, NULL);
+static void kmplayer_gst_parse_pcm_caps(kmplayer_gst_pcm_tap *tap, const GstCaps *caps) {
+    if (!tap || !caps || gst_caps_get_size(caps) == 0) return;
+    const GstStructure *structure = gst_caps_get_structure(caps, 0);
+    int rate = 0;
+    int channels = 0;
+    if (gst_structure_get_int(structure, "rate", &rate) && rate > 0) {
+        tap->sample_rate = rate;
+    }
+    if (gst_structure_get_int(structure, "channels", &channels) && channels > 0) {
+        tap->channels = channels;
+    }
+}
 
-    GstElement *level = gst_element_factory_make("level", NULL);
-    if (!level) return spectrum;
-    GstElement *bin = gst_bin_new(NULL);
-    gst_bin_add_many(GST_BIN(bin), level, spectrum, NULL);
-    if (!gst_element_link(level, spectrum)) {
-        gst_object_unref(bin);
-        return spectrum;
+static GstPadProbeReturn kmplayer_gst_pcm_pad_probe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
+    kmplayer_gst_pcm_tap *tap = (kmplayer_gst_pcm_tap *)user_data;
+    if (!tap || !tap->player) return GST_PAD_PROBE_OK;
+
+    if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM) {
+        GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
+        if (!event) return GST_PAD_PROBE_OK;
+        switch (GST_EVENT_TYPE(event)) {
+            case GST_EVENT_CAPS: {
+                GstCaps *caps = NULL;
+                gst_event_parse_caps(event, &caps);
+                kmplayer_gst_parse_pcm_caps(tap, caps);
+                break;
+            }
+            case GST_EVENT_SEGMENT: {
+                gst_event_copy_segment(event, &tap->segment);
+                tap->has_segment = 1;
+                break;
+            }
+            case GST_EVENT_FLUSH_STOP: {
+                tap->has_segment = 0;
+                break;
+            }
+            default:
+                break;
+        }
+        return GST_PAD_PROBE_OK;
     }
 
-    if (out_level) *out_level = level;
-    g_object_set(level, "post-messages", FALSE, NULL);
-    GstPad *sink = gst_element_get_static_pad(level, "sink");
-    GstPad *source = gst_element_get_static_pad(spectrum, "src");
+    if (!(GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER)) {
+        return GST_PAD_PROBE_OK;
+    }
+    kmplayer_gst_player *player = tap->player;
+    if (!g_atomic_int_get(&player->pcm_enabled)) {
+        return GST_PAD_PROBE_OK;
+    }
+
+    if (tap->sample_rate <= 0 || tap->channels <= 0) {
+        GstCaps *caps = gst_pad_get_current_caps(pad);
+        kmplayer_gst_parse_pcm_caps(tap, caps);
+        if (caps) gst_caps_unref(caps);
+        if (tap->sample_rate <= 0 || tap->channels <= 0) return GST_PAD_PROBE_OK;
+    }
+
+    GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (!buffer) return GST_PAD_PROBE_OK;
+    GstMapInfo map;
+    if (!gst_buffer_map(buffer, &map, GST_MAP_READ)) return GST_PAD_PROBE_OK;
+
+    const int channels = tap->channels;
+    const size_t bytes_per_frame = (size_t)channels * sizeof(float);
+    const size_t frames = bytes_per_frame > 0 ? map.size / bytes_per_frame : 0;
+    if (frames > 0) {
+        int64_t running_time_us = -1;
+        GstClockTime pts = GST_BUFFER_PTS(buffer);
+        if (tap->has_segment && GST_CLOCK_TIME_IS_VALID(pts)) {
+            GstClockTime rt = gst_segment_to_running_time(&tap->segment, GST_FORMAT_TIME, pts);
+            if (GST_CLOCK_TIME_IS_VALID(rt)) {
+                running_time_us = (int64_t)(rt / GST_USECOND);
+            }
+        }
+
+        float stack_mono[KMPLAYER_PCM_STACK_FRAMES];
+        float *mono = frames <= KMPLAYER_PCM_STACK_FRAMES
+            ? stack_mono
+            : (float *)malloc(frames * sizeof(float));
+        if (mono) {
+            const float *src = (const float *)map.data;
+            if (channels == 1) {
+                memcpy(mono, src, frames * sizeof(float));
+            } else {
+                const float inv_channels = 1.0f / (float)channels;
+                for (size_t i = 0; i < frames; i++) {
+                    float sum = 0.0f;
+                    const size_t base = i * (size_t)channels;
+                    for (int c = 0; c < channels; c++) {
+                        sum += src[base + (size_t)c];
+                    }
+                    mono[i] = sum * inv_channels;
+                }
+            }
+            g_mutex_lock(&player->pcm_lock);
+            if (player->pcm_callback) {
+                player->pcm_callback(
+                    player->pcm_user_data,
+                    mono,
+                    (int)frames,
+                    tap->sample_rate,
+                    running_time_us
+                );
+            }
+            g_mutex_unlock(&player->pcm_lock);
+            if (mono != stack_mono) free(mono);
+        }
+    }
+
+    gst_buffer_unmap(buffer, &map);
+    return GST_PAD_PROBE_OK;
+}
+
+static GstElement *kmplayer_gst_create_pcm_tap_filter(kmplayer_gst_player *player) {
+    GstElement *convert = gst_element_factory_make("audioconvert", NULL);
+    GstElement *capsfilter = gst_element_factory_make("capsfilter", NULL);
+    if (!convert || !capsfilter) {
+        if (convert) gst_object_unref(convert);
+        if (capsfilter) gst_object_unref(capsfilter);
+        return NULL;
+    }
+    GstCaps *caps = gst_caps_from_string("audio/x-raw,format=F32LE,layout=interleaved");
+    g_object_set(G_OBJECT(capsfilter), "caps", caps, NULL);
+    gst_caps_unref(caps);
+
+    GstElement *bin = gst_bin_new(NULL);
+    gst_bin_add_many(GST_BIN(bin), convert, capsfilter, NULL);
+    if (!gst_element_link(convert, capsfilter)) {
+        gst_object_unref(bin);
+        return NULL;
+    }
+
+    GstPad *sink = gst_element_get_static_pad(convert, "sink");
+    GstPad *source = gst_element_get_static_pad(capsfilter, "src");
+    kmplayer_gst_pcm_tap *tap = (kmplayer_gst_pcm_tap *)calloc(1, sizeof(kmplayer_gst_pcm_tap));
+    if (!tap || !sink || !source) {
+        if (tap) free(tap);
+        if (sink) gst_object_unref(sink);
+        if (source) gst_object_unref(source);
+        gst_object_unref(bin);
+        return NULL;
+    }
+    tap->player = player;
+    gst_pad_add_probe(
+        source,
+        GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+        kmplayer_gst_pcm_pad_probe,
+        tap,
+        free
+    );
+
     gst_element_add_pad(bin, gst_ghost_pad_new("sink", sink));
     gst_element_add_pad(bin, gst_ghost_pad_new("src", source));
     gst_object_unref(sink);
     gst_object_unref(source);
-    gst_object_unref(spectrum);
     return gst_object_ref_sink(bin);
-}
-
-static void kmplayer_gst_apply_spectrum_to_elements(
-    GstElement *spectrum,
-    GstElement *level,
-    int bands,
-    int update_rate_hz
-) {
-    if (!spectrum) return;
-    if (bands <= 0 || update_rate_hz <= 0) {
-        g_object_set(G_OBJECT(spectrum), "post-messages", FALSE, NULL);
-        if (level) g_object_set(G_OBJECT(level), "post-messages", FALSE, NULL);
-        return;
-    }
-    guint64 interval = GST_SECOND / (guint64)update_rate_hz;
-    if (level) {
-        g_object_set(G_OBJECT(level), "interval", interval, "post-messages", TRUE, NULL);
-    }
-    g_object_set(
-        G_OBJECT(spectrum),
-        "post-messages", FALSE,
-        "bands", (guint)bands,
-        "interval", interval,
-        "post-messages", TRUE,
-        NULL
-    );
 }
 
 static void kmplayer_gst_teardown_merged(kmplayer_gst_player *player) {
     if (!player) return;
+    kmplayer_raw_source_mark_destroyed(player->merged_audio_raw);
+    kmplayer_raw_source_mark_destroyed(player->merged_video_raw);
     if (player->merged_pipeline) {
         gst_element_set_state(player->merged_pipeline, GST_STATE_NULL);
     }
@@ -459,8 +581,6 @@ static void kmplayer_gst_teardown_merged(kmplayer_gst_player *player) {
     }
     player->merged_volume = NULL;
     player->merged_video_sink = NULL;
-    player->merged_spectrum = NULL;
-    player->merged_level = NULL;
     if (player->merged_audio_raw) {
         kmplayer_raw_source_free(player->merged_audio_raw, 1);
         player->merged_audio_raw = NULL;
@@ -479,46 +599,6 @@ static void kmplayer_gst_clear_playbin_raw(kmplayer_gst_player *player) {
     if (!player || !player->playbin_raw) return;
     kmplayer_raw_source_free(player->playbin_raw, 1);
     player->playbin_raw = NULL;
-}
-
-static void kmplayer_gst_record_level(kmplayer_gst_player *player, const GstStructure *structure) {
-    GstClockTime running_time;
-    if (!gst_structure_get_clock_time(structure, "running-time", &running_time) ||
-        !GST_CLOCK_TIME_IS_VALID(running_time)) return;
-    const GValue *value = gst_structure_get_value(structure, "peak");
-    const GValueArray *peaks = value ? g_value_get_boxed(value) : NULL;
-    if (!peaks || peaks->n_values == 0) return;
-
-    double peak_db = -INFINITY;
-    for (guint i = 0; i < peaks->n_values; i++)
-        peak_db = fmax(peak_db, g_value_get_double(&peaks->values[i]));
-
-    guint previous = (player->next_level + KMPLAYER_LEVEL_HISTORY - 1) % KMPLAYER_LEVEL_HISTORY;
-    if (player->level_count && running_time <= player->levels[previous].running_time)
-        player->level_count = 0;
-    player->levels[player->next_level] =
-        (kmplayer_gst_level){running_time, (float)fmin(1.0, pow(10.0, peak_db / 20.0))};
-    player->next_level = (player->next_level + 1) % KMPLAYER_LEVEL_HISTORY;
-    if (player->level_count < KMPLAYER_LEVEL_HISTORY) player->level_count++;
-}
-
-static float kmplayer_gst_spectrum_peak(
-    const kmplayer_gst_player *player, GstClockTime running_time, GstClockTime duration
-) {
-    if (!GST_CLOCK_TIME_IS_VALID(running_time) || !GST_CLOCK_TIME_IS_VALID(duration)) return NAN;
-    GstClockTime closest = duration / 2;
-    float peak = NAN;
-    for (guint i = 0; i < player->level_count; i++) {
-        guint index = (player->next_level + KMPLAYER_LEVEL_HISTORY - 1 - i) % KMPLAYER_LEVEL_HISTORY;
-        kmplayer_gst_level level = player->levels[index];
-        GstClockTime distance = running_time > level.running_time
-            ? running_time - level.running_time : level.running_time - running_time;
-        if (distance < closest) {
-            closest = distance;
-            peak = level.peak;
-        }
-    }
-    return peak;
 }
 
 int kmplayer_gst_init(char *error_message, size_t error_message_size) {
@@ -557,6 +637,8 @@ kmplayer_gst_player *kmplayer_gst_player_create(int audio_only, char *error_mess
     kmplayer_header_bag_init(&player->merged_audio_headers);
     kmplayer_header_bag_init(&player->merged_video_headers);
     g_mutex_init(&player->bus_lock);
+    g_mutex_init(&player->pcm_lock);
+    g_mutex_init(&player->audio_info_lock);
     player->merged_audio_cfg.headers = &player->merged_audio_headers;
     player->merged_video_cfg.headers = &player->merged_video_headers;
     player->speed = 1.0;
@@ -570,7 +652,7 @@ kmplayer_gst_player *kmplayer_gst_player_create(int audio_only, char *error_mess
         player->playbin, "deep-element-added", G_CALLBACK(kmplayer_gst_on_deep_element_added), player);
     player->bus = gst_element_get_bus(player->playbin);
 
-    GstElement *analysis = kmplayer_gst_create_analysis_filter(&player->spectrum, &player->level);
+    GstElement *analysis = kmplayer_gst_create_pcm_tap_filter(player);
     if (analysis) {
         g_object_set(player->playbin, "audio-filter", analysis, NULL);
         gst_object_unref(analysis);
@@ -606,9 +688,32 @@ kmplayer_gst_player *kmplayer_gst_player_create(int audio_only, char *error_mess
     return player;
 }
 
+void kmplayer_gst_player_wake_poll(kmplayer_gst_player *player) {
+    if (!player) return;
+    g_mutex_lock(&player->bus_lock);
+    GstBus *main_bus = player->bus ? GST_BUS(gst_object_ref(player->bus)) : NULL;
+    GstBus *merged_bus = player->merged_bus ? GST_BUS(gst_object_ref(player->merged_bus)) : NULL;
+    g_mutex_unlock(&player->bus_lock);
+    if (main_bus) {
+        gst_bus_set_flushing(main_bus, TRUE);
+        gst_object_unref(main_bus);
+    }
+    if (merged_bus) {
+        gst_bus_set_flushing(merged_bus, TRUE);
+        gst_object_unref(merged_bus);
+    }
+}
+
 void kmplayer_gst_player_destroy(kmplayer_gst_player *player) {
     if (!player) return;
+    kmplayer_gst_player_wake_poll(player);
+    g_atomic_int_set(&player->pcm_enabled, 0);
+    g_mutex_lock(&player->pcm_lock);
+    player->pcm_callback = NULL;
+    player->pcm_user_data = NULL;
+    g_mutex_unlock(&player->pcm_lock);
     kmplayer_gst_teardown_merged(player);
+    kmplayer_raw_source_mark_destroyed(player->playbin_raw);
     if (player->playbin) {
         if (player->source_setup_handler) {
             g_signal_handler_disconnect(player->playbin, player->source_setup_handler);
@@ -631,6 +736,8 @@ void kmplayer_gst_player_destroy(kmplayer_gst_player *player) {
     g_mutex_unlock(&player->bus_lock);
     if (main_bus) gst_object_unref(main_bus);
     g_mutex_clear(&player->bus_lock);
+    g_mutex_clear(&player->pcm_lock);
+    g_mutex_clear(&player->audio_info_lock);
     if (player->playbin) gst_object_unref(player->playbin);
     free(player);
 }
@@ -647,6 +754,7 @@ int kmplayer_gst_player_load_with_headers(
     kmplayer_gst_teardown_merged(player);
     gst_element_set_state(player->playbin, GST_STATE_NULL);
     kmplayer_gst_clear_playbin_raw(player);
+    kmplayer_gst_reset_audio_info(player);
     if (player->last_sample) {
         gst_sample_unref(player->last_sample);
         player->last_sample = NULL;
@@ -677,6 +785,7 @@ int kmplayer_gst_player_load_raw(
     kmplayer_gst_teardown_merged(player);
     gst_element_set_state(player->playbin, GST_STATE_NULL);
     kmplayer_gst_clear_playbin_raw(player);
+    kmplayer_gst_reset_audio_info(player);
     if (player->last_sample) {
         gst_sample_unref(player->last_sample);
         player->last_sample = NULL;
@@ -727,6 +836,7 @@ int kmplayer_gst_player_load_merged(
     kmplayer_gst_teardown_merged(player);
     gst_element_set_state(player->playbin, GST_STATE_NULL);
     kmplayer_gst_clear_playbin_raw(player);
+    kmplayer_gst_reset_audio_info(player);
     if (player->last_sample) {
         gst_sample_unref(player->last_sample);
         player->last_sample = NULL;
@@ -762,9 +872,7 @@ int kmplayer_gst_player_load_merged(
         return 0;
     }
 
-    GstElement *m_spectrum = NULL;
-    GstElement *m_level = NULL;
-    GstElement *analysis = kmplayer_gst_create_analysis_filter(&m_spectrum, &m_level);
+    GstElement *analysis = kmplayer_gst_create_pcm_tap_filter(player);
 
     GstCaps *caps = gst_caps_from_string("video/x-raw,format=BGRA");
     g_object_set(
@@ -779,10 +887,6 @@ int kmplayer_gst_player_load_merged(
     gst_caps_unref(caps);
 
     g_object_set(G_OBJECT(volume), "volume", player->volume, "mute", player->muted ? TRUE : FALSE, NULL);
-    if (m_spectrum && player->configured_spectrum_bands > 0 && player->configured_spectrum_rate_hz > 0) {
-        kmplayer_gst_apply_spectrum_to_elements(
-            m_spectrum, m_level, player->configured_spectrum_bands, player->configured_spectrum_rate_hz);
-    }
 
     gst_bin_add_many(
         GST_BIN(pipe),
@@ -832,8 +936,6 @@ int kmplayer_gst_player_load_merged(
     g_mutex_unlock(&player->bus_lock);
     player->merged_volume = volume;
     player->merged_video_sink = GST_APP_SINK(video_sink);
-    player->merged_spectrum = m_spectrum;
-    player->merged_level = m_level;
     player->speed = 1.0;
 
     GstStateChangeReturn result = gst_element_set_state(
@@ -851,8 +953,6 @@ int kmplayer_gst_player_load_merged(
         player->merged_pipeline = NULL;
         player->merged_volume = NULL;
         player->merged_video_sink = NULL;
-        player->merged_spectrum = NULL;
-        player->merged_level = NULL;
         player->merged_audio_raw = NULL;
         player->merged_video_raw = NULL;
         player->merged_audio_cfg.raw = NULL;
@@ -876,6 +976,7 @@ int kmplayer_gst_player_pause(kmplayer_gst_player *player) {
 
 int kmplayer_gst_player_stop(kmplayer_gst_player *player) {
     if (!player) return 0;
+    kmplayer_gst_reset_audio_info(player);
     return gst_element_set_state(kmplayer_active_pipeline(player), GST_STATE_READY) != GST_STATE_CHANGE_FAILURE;
 }
 
@@ -915,36 +1016,18 @@ int kmplayer_gst_player_set_muted(kmplayer_gst_player *player, int muted) {
     return 1;
 }
 
-int kmplayer_gst_player_set_spectrum(kmplayer_gst_player *player, int bands, int update_rate_hz) {
+int kmplayer_gst_player_set_pcm_callback(
+    kmplayer_gst_player *player,
+    kmplayer_gst_pcm_callback callback,
+    void *user_data
+) {
     if (!player) return 0;
-    GstElement *spec = kmplayer_active_spectrum(player);
-    GstElement *lvl = kmplayer_active_level(player);
-    if (!spec) return 0;
-    if (bands <= 0 || update_rate_hz <= 0) {
-        player->configured_spectrum_bands = 0;
-        player->configured_spectrum_rate_hz = 0;
-        kmplayer_gst_apply_spectrum_to_elements(player->spectrum, player->level, 0, 0);
-        kmplayer_gst_apply_spectrum_to_elements(player->merged_spectrum, player->merged_level, 0, 0);
-        player->spectrum_band_count = 0;
-        return 1;
-    }
-    if (bands > 4096) return 0;
-    player->configured_spectrum_bands = bands;
-    player->configured_spectrum_rate_hz = update_rate_hz;
-    player->spectrum_band_count = 0;
-    kmplayer_gst_apply_spectrum_to_elements(spec, lvl, bands, update_rate_hz);
+    g_mutex_lock(&player->pcm_lock);
+    player->pcm_callback = callback;
+    player->pcm_user_data = callback ? user_data : NULL;
+    g_atomic_int_set(&player->pcm_enabled, callback ? 1 : 0);
+    g_mutex_unlock(&player->pcm_lock);
     return 1;
-}
-
-int kmplayer_gst_player_copy_spectrum(kmplayer_gst_player *player,
-    float *bands, int capacity, int *sample_rate_hz, int64_t *running_time_us, float *peak) {
-    if (!player || !bands || capacity <= 0 || player->spectrum_band_count <= 0) return 0;
-    int count = player->spectrum_band_count < capacity ? player->spectrum_band_count : capacity;
-    memcpy(bands, player->spectrum_bands, (size_t)count * sizeof(float));
-    if (sample_rate_hz) *sample_rate_hz = player->spectrum_sample_rate;
-    if (running_time_us) *running_time_us = player->spectrum_running_time_us;
-    if (peak) *peak = player->spectrum_peak;
-    return count;
 }
 
 int64_t kmplayer_gst_player_running_time_us(kmplayer_gst_player *player) {
@@ -1064,6 +1147,47 @@ int kmplayer_gst_player_is_seekable(kmplayer_gst_player *player) {
     gst_query_parse_seeking(query, NULL, &seekable, NULL, NULL);
     gst_query_unref(query);
     return seekable ? 1 : 0;
+}
+
+int kmplayer_gst_player_audio_info(kmplayer_gst_player *player, kmplayer_gst_audio_info *out_info) {
+    if (!player || !out_info) return 0;
+    memset(out_info, 0, sizeof(*out_info));
+
+    int pad_rate = 0;
+    int pad_channels = 0;
+    int pad_bit_depth = 0;
+    if (!player->merged_pipeline && player->playbin) {
+        GstPad *pad = NULL;
+        g_signal_emit_by_name(player->playbin, "get-audio-pad", 0, &pad);
+        if (pad) {
+            GstCaps *caps = gst_pad_get_current_caps(pad);
+            if (caps && gst_caps_get_size(caps) > 0) {
+                const GstStructure *st = gst_caps_get_structure(caps, 0);
+                gint rate = 0;
+                gint channels = 0;
+                if (gst_structure_get_int(st, "rate", &rate) && rate > 0) pad_rate = rate;
+                if (gst_structure_get_int(st, "channels", &channels) && channels > 0) pad_channels = channels;
+                const gchar *fmt = gst_structure_get_string(st, "format");
+                pad_bit_depth = kmplayer_gst_format_bit_depth(fmt);
+            }
+            if (caps) gst_caps_unref(caps);
+            gst_object_unref(pad);
+        }
+    }
+
+    g_mutex_lock(&player->audio_info_lock);
+    if (pad_rate > 0) player->audio_sample_rate_hz = pad_rate;
+    if (pad_channels > 0) player->audio_channel_count = pad_channels;
+    if (pad_bit_depth > 0) player->audio_bit_depth = pad_bit_depth;
+    out_info->bitrate_bps = player->audio_bitrate_bps;
+    out_info->sample_rate_hz = player->audio_sample_rate_hz;
+    out_info->bit_depth = player->audio_bit_depth;
+    out_info->channel_count = player->audio_channel_count;
+    kmplayer_copy_message(out_info->codec, sizeof(out_info->codec), player->audio_codec);
+    g_mutex_unlock(&player->audio_info_lock);
+
+    return (out_info->bitrate_bps > 0 || out_info->sample_rate_hz > 0 ||
+            out_info->bit_depth > 0 || out_info->codec[0] != '\0') ? 1 : 0;
 }
 
 uintptr_t kmplayer_gst_player_pipeline(kmplayer_gst_player *player) {
@@ -1188,8 +1312,7 @@ int kmplayer_gst_player_poll_event(
         GST_MESSAGE_EOS |
         GST_MESSAGE_ASYNC_DONE |
         GST_MESSAGE_BUFFERING |
-        GST_MESSAGE_TAG |
-        GST_MESSAGE_ELEMENT
+        GST_MESSAGE_TAG
     );
     gst_object_unref(bus);
     if (!event) return KMPLAYER_GST_EVENT_NONE;
@@ -1222,53 +1345,40 @@ int kmplayer_gst_player_poll_event(
         case GST_MESSAGE_TAG: {
             GstTagList *tags = NULL;
             gst_message_parse_tag(event, &tags);
+            int audio_updated = 0;
+            if (tags) {
+                guint bitrate = 0;
+                guint nominal_bitrate = 0;
+                gchar *audio_codec = NULL;
+                const gboolean has_bitrate = gst_tag_list_get_uint(tags, GST_TAG_BITRATE, &bitrate);
+                const gboolean has_nominal = gst_tag_list_get_uint(tags, GST_TAG_NOMINAL_BITRATE, &nominal_bitrate);
+                const gboolean has_codec = gst_tag_list_get_string(tags, GST_TAG_AUDIO_CODEC, &audio_codec);
+                if (has_bitrate || has_nominal || has_codec) {
+                    g_mutex_lock(&player->audio_info_lock);
+                    if (has_bitrate && bitrate > 0) {
+                        player->audio_bitrate_bps = (int)bitrate;
+                        audio_updated = 1;
+                    } else if (has_nominal && nominal_bitrate > 0 && player->audio_bitrate_bps <= 0) {
+                        player->audio_bitrate_bps = (int)nominal_bitrate;
+                        audio_updated = 1;
+                    }
+                    if (has_codec && audio_codec && audio_codec[0]) {
+                        kmplayer_copy_message(player->audio_codec, sizeof(player->audio_codec), audio_codec);
+                        audio_updated = 1;
+                    }
+                    g_mutex_unlock(&player->audio_info_lock);
+                }
+                g_free(audio_codec);
+            }
             gchar *title = NULL;
             if (tags && gst_tag_list_get_string(tags, GST_TAG_TITLE, &title)) {
                 kmplayer_copy_message(message, message_size, title);
                 result = KMPLAYER_GST_EVENT_TITLE;
+            } else if (audio_updated) {
+                result = KMPLAYER_GST_EVENT_AUDIO_INFO;
             }
             g_free(title);
             if (tags) gst_tag_list_unref(tags);
-            break;
-        }
-        case GST_MESSAGE_ELEMENT: {
-            GstElement *spec = kmplayer_active_spectrum(player);
-            GstElement *lvl = kmplayer_active_level(player);
-            if (!spec) break;
-            const GstStructure *structure = gst_message_get_structure(event);
-            if (lvl && GST_MESSAGE_SRC(event) == GST_OBJECT(lvl)) {
-                if (structure && gst_structure_has_name(structure, "level"))
-                    kmplayer_gst_record_level(player, structure);
-                break;
-            }
-            if (!structure || !gst_structure_has_name(structure, "spectrum")) break;
-            const GValue *magnitudes = gst_structure_get_value(structure, "magnitude");
-            if (!magnitudes || !GST_VALUE_HOLDS_LIST(magnitudes)) break;
-            GstPad *pad = gst_element_get_static_pad(spec, "sink");
-            GstCaps *caps = pad ? gst_pad_get_current_caps(pad) : NULL;
-            int rate = 0;
-            if (caps && gst_caps_get_size(caps) > 0)
-                gst_structure_get_int(gst_caps_get_structure(caps, 0), "rate", &rate);
-            if (caps) gst_caps_unref(caps);
-            if (pad) gst_object_unref(pad);
-            if (rate <= 0) break;
-            guint count = gst_value_list_get_size(magnitudes);
-            if (count > 4096) count = 4096;
-            for (guint i = 0; i < count; i++) {
-                const GValue *v = gst_value_list_get_value(magnitudes, i);
-                player->spectrum_bands[i] = G_VALUE_HOLDS_FLOAT(v) ? g_value_get_float(v) :
-                    G_VALUE_HOLDS_DOUBLE(v) ? (float)g_value_get_double(v) : -120.0f;
-            }
-            player->spectrum_band_count = (int)count;
-            player->spectrum_sample_rate = rate;
-            GstClockTime running_time = GST_CLOCK_TIME_NONE;
-            GstClockTime duration = GST_CLOCK_TIME_NONE;
-            gst_structure_get_clock_time(structure, "running-time", &running_time);
-            gst_structure_get_clock_time(structure, "duration", &duration);
-            player->spectrum_running_time_us = GST_CLOCK_TIME_IS_VALID(running_time)
-                ? (int64_t)(running_time / GST_USECOND) : -1;
-            player->spectrum_peak = kmplayer_gst_spectrum_peak(player, running_time, duration);
-            result = KMPLAYER_GST_EVENT_SPECTRUM;
             break;
         }
         default:

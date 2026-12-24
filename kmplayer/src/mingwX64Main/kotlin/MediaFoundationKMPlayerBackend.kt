@@ -73,10 +73,10 @@ import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -117,6 +117,7 @@ internal class MediaFoundationKMPlayerBackend(
     private var audioBuffering: Boolean = false
     private var videoBuffering: Boolean = false
     private var analyzer: KMPcmSpectrumAnalyzer? = null
+    private var analyzerPollIntervalMs: Long = 16L
 
     private val isMergedMode: Boolean get() = audioHandle != null
     private val masterHandle: CPointer<kmplayer_mf_player> get() = audioHandle ?: handle
@@ -127,7 +128,7 @@ internal class MediaFoundationKMPlayerBackend(
         if (kmplayer_mf_player_set_audio_analysis(masterHandle, 1) == 0) {
             return@withNativeLock failure("audio-analysis-unavailable", "Media Foundation could not install an audio sample tap")
         }
-        val created = KMPcmSpectrumAnalyzer(config, matchGStreamer = true) {
+        val created = KMPcmSpectrumAnalyzer(config) {
             if (!closed) {
                 withNativeLock {
                     if (!closed) {
@@ -138,6 +139,7 @@ internal class MediaFoundationKMPlayerBackend(
                 }
             }
         }
+        analyzerPollIntervalMs = (1000L / config.updateRateHz).coerceIn(4L, 16L)
         analyzer = created
         KMResult.Success(created)
     }
@@ -175,15 +177,17 @@ internal class MediaFoundationKMPlayerBackend(
         var progressTick = 0
         var syncTick = 0
         while (isActive && !closed) {
-            val fastDelay = lock.withLock {
-                if (closed) return@withLock false
-                val shouldRefresh = analyzer == null || progressTick++ % 4 == 0
+            val pollDelayMs = lock.withLock {
+                if (closed) return@withLock 100L
+                val activePollMs = if (analyzer != null) analyzerPollIntervalMs else 100L
+                val refreshCadence = (100L / activePollMs).toInt().coerceAtLeast(1)
+                val shouldRefresh = analyzer == null || progressTick++ % refreshCadence == 0
                 val shouldSync = shouldRefresh && syncTick++ % 5 == 0
                 pollOnceLocked(shouldRefresh = shouldRefresh, shouldSync = shouldSync)
-                analyzer != null
+                activePollMs
             }
             if (closed) break
-            delay(if (fastDelay) 25.milliseconds else 100.milliseconds)
+            delay(pollDelayMs.milliseconds)
         }
     }
 
@@ -522,14 +526,21 @@ internal class MediaFoundationKMPlayerBackend(
         }
         if (alreadyClosed) return
         activeAnalyzer?.close()
-        runBlocking { pollingJob.cancelAndJoin() }
-        scope.cancel()
-        withNativeLock {
-            audioHandle?.let { kmplayer_mf_player_destroy(it) }
-            audioHandle = null
-            kmplayer_mf_player_destroy(handle)
-            mutableState.update {
-                it.copy(mediaStatus = KMMediaStatus.Released, playWhenReady = false, isBuffering = false)
+        pollingJob.cancel()
+        mutableState.update {
+            it.copy(mediaStatus = KMMediaStatus.Released, playWhenReady = false, isBuffering = false)
+        }
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                activeAnalyzer?.awaitClosed()
+                pollingJob.join()
+                scope.cancel()
+            } finally {
+                lock.withLock {
+                    audioHandle?.let { kmplayer_mf_player_destroy(it) }
+                    audioHandle = null
+                    kmplayer_mf_player_destroy(handle)
+                }
             }
         }
     }

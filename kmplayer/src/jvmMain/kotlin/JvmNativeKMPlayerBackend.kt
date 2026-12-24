@@ -43,6 +43,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
         private set
     private var videoEnabled = config.audioOnly == false
     private var analyzer: KMPcmSpectrumAnalyzer? = null
+    private var analyzerPollNanos: Long = 16_000_000L
     private var frameMemory: Memory? = null
     private var frameWidth = 0
     private var frameHeight = 0
@@ -126,7 +127,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
         }
         if (analyzer != null && now >= nextAudioNanos) {
             captureAudio(mergedAudio)
-            nextAudioNanos = now + 25_000_000L
+            nextAudioNanos = now + analyzerPollNanos
         }
         if (videoEnabled && video != null && videoSourceLoaded) captureVideo(video)
     }
@@ -139,7 +140,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
         }
         if (analyzer != null && now >= nextAudioNanos) {
             captureAudio(player)
-            nextAudioNanos = now + 25_000_000L
+            nextAudioNanos = now + analyzerPollNanos
         }
         if (videoEnabled && sourceLoaded) captureVideo(player)
     }
@@ -515,9 +516,10 @@ internal class JvmNativeKMPlayerBackend private constructor(
         if (bridge.player_set_audio_analysis(player, 1) == 0) {
             return@action failure("audio-analysis-unavailable", "Decoded audio analysis is unavailable on this $kind player")
         }
-        val created = KMPcmSpectrumAnalyzer(config, matchGStreamer = true) {
+        val created = KMPcmSpectrumAnalyzer(config) {
             disableAudioAnalysis()
         }
+        analyzerPollNanos = (1_000_000_000L / config.updateRateHz).coerceIn(4_000_000L, 16_000_000L)
         analyzer = created
         KMResult.Success(created)
     }

@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalAtomicApi::class)
 
 package dev.brahmkshatriya.kmplayer.internal
 
@@ -56,10 +56,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import platform.AVFoundation.*
-import platform.AVFoundation.audioOutputDeviceUniqueID
 import platform.CoreMedia.CMTimeGetSeconds
 import platform.CoreMedia.CMTimeMakeWithSeconds
 import platform.CoreMedia.CMTimeRangeContainsTime
@@ -73,11 +71,15 @@ import platform.Foundation.NSOperationQueue
 import platform.Foundation.NSURL
 import platform.Foundation.NSValue
 import platform.Foundation.dataWithBytes
+import platform.Foundation.dataWithContentsOfURL
 import platform.darwin.NSObject
 import platform.darwin.dispatch_queue_create
 import platform.darwin.dispatch_queue_t
 import platform.darwin.dispatch_sync
+import platform.posix.memcpy
 import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -85,6 +87,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
 private const val RAW_READ_CHUNK_BYTES = 64 * 1024
+private const val MAX_OGG_OPUS_REMUX_BYTES = 128 * 1024 * 1024
 private const val MERGED_DRIFT_THRESHOLD_SECONDS = 0.20
 
 internal class AvFoundationKMPlayerBackend internal constructor(
@@ -112,7 +115,9 @@ internal class AvFoundationKMPlayerBackend internal constructor(
     @Volatile private var requestedVolume = 100.0
     @Volatile private var muted = false
     private var speed = 1.0
-    @Volatile private var closed = false
+    private val closedFlag = AtomicBoolean(false)
+    private val closed: Boolean
+        get() = closedFlag.load()
     private var audioTap: COpaquePointer? = kmplayer_av_audio_tap_create()
     @Volatile private var audioTapAttached = false
     @Volatile private var analyzer: KMPcmSpectrumAnalyzer? = null
@@ -138,7 +143,7 @@ internal class AvFoundationKMPlayerBackend internal constructor(
         if (analyzer != null) return failure("audio-analyzer-active", "Close the existing analyzer before creating another.")
         val tap = audioTap
             ?: return failure("audio-analysis-unavailable", "AVFoundation could not allocate an audio sample tap")
-        val created = KMPcmSpectrumAnalyzer(config, matchGStreamer = true) {
+        val created = KMPcmSpectrumAnalyzer(config) {
             audioCaptureJob?.cancel()
             audioCaptureJob = null
             analyzer = null
@@ -154,11 +159,12 @@ internal class AvFoundationKMPlayerBackend internal constructor(
         }
         attachAudioTapIfNeeded()
         scheduleAttachIfNeeded()
+        val pollDelayMs = (1000L / config.updateRateHz).coerceIn(4L, 16L)
         audioCaptureJob = scope.launch {
             val samples = FloatArray(8192)
             while (isActive && !closed && analyzer === created) {
                 captureAudio(created, samples)
-                delay(25.milliseconds)
+                delay(pollDelayMs.milliseconds)
             }
         }
         return KMResult.Success(created)
@@ -217,7 +223,7 @@ internal class AvFoundationKMPlayerBackend internal constructor(
         val master: AVPlayer
         if (merged) {
             val companionAudio = AVPlayer()
-            companionAudio.audioOutputDeviceUniqueID = preferredAudioOutputDeviceId
+            applyPlatformAudioOutputDevice(companionAudio, preferredAudioOutputDeviceId)
             companionAudio.replaceCurrentItemWithPlayerItem(audioItem)
             audioPlayer = companionAudio
             currentAudioItem = audioItem
@@ -226,7 +232,7 @@ internal class AvFoundationKMPlayerBackend internal constructor(
             player.replaceCurrentItemWithPlayerItem(videoItem)
             master = companionAudio
         } else {
-            player.audioOutputDeviceUniqueID = preferredAudioOutputDeviceId
+            applyPlatformAudioOutputDevice(player, preferredAudioOutputDeviceId)
             currentAudioItem = audioItem
             currentVideoItem = videoItem
             player.replaceCurrentItemWithPlayerItem(audioItem)
@@ -351,10 +357,15 @@ internal class AvFoundationKMPlayerBackend internal constructor(
         }
     }
 
-    override fun setAudioOutputDevice(deviceId: String?): KMResult<Unit> = action {
-        preferredAudioOutputDeviceId = deviceId
-        masterPlayer().audioOutputDeviceUniqueID = deviceId
-        player.audioOutputDeviceUniqueID = deviceId
+    override fun setAudioOutputDevice(deviceId: String?): KMResult<Unit> {
+        if (!supportsPlatformAudioOutputDevice()) {
+            return super.setAudioOutputDevice(deviceId)
+        }
+        return action {
+            preferredAudioOutputDeviceId = deviceId
+            applyPlatformAudioOutputDevice(masterPlayer(), deviceId)
+            applyPlatformAudioOutputDevice(player, deviceId)
+        }
     }
 
     override fun setVideoEnabled(enabled: Boolean): KMResult<Unit> {
@@ -391,6 +402,18 @@ internal class AvFoundationKMPlayerBackend internal constructor(
         }
         val url = NSURL.URLWithString(source.uri)
             ?: return failure("invalid-uri", "AVFoundation could not parse the media URI")
+        if (url.fileURL && OggOpusToMp4Remuxer.shouldAttemptRemux(source.uri, source.mimeType)) {
+            val remuxed = readLocalOggOpusAsMp4(url)
+            if (remuxed != null) {
+                val delegate = KMRawResourceLoaderDelegate(InMemoryKMByteStream(remuxed), "audio/mp4", scope)
+                val customUrl = delegate.customUrl
+                    ?: return failure("invalid-uri", "AVFoundation could not create a remuxed Opus URL")
+                val asset = AVURLAsset.URLAssetWithURL(customUrl, null)
+                asset.resourceLoader.setDelegate(delegate, delegate.queue)
+                delegates.add(delegate)
+                return KMResult.Success(AVPlayerItem(asset))
+            }
+        }
         val options: Map<Any?, *>? =
             if (source.headers.isEmpty()) {
                 null
@@ -399,6 +422,18 @@ internal class AvFoundationKMPlayerBackend internal constructor(
             }
         val asset = AVURLAsset.URLAssetWithURL(url, options)
         return KMResult.Success(AVPlayerItem(asset))
+    }
+
+    private fun readLocalOggOpusAsMp4(url: NSURL): ByteArray? {
+        val data = NSData.dataWithContentsOfURL(url) ?: return null
+        val size = data.length.toInt()
+        if (size <= 0 || size > MAX_OGG_OPUS_REMUX_BYTES) return null
+        val ptr = data.bytes ?: return null
+        val raw = ByteArray(size)
+        raw.usePinned { pinned ->
+            memcpy(pinned.addressOf(0), ptr, data.length)
+        }
+        return OggOpusToMp4Remuxer.remuxOrNull(raw)
     }
 
     private fun clearRawDelegates() {
@@ -506,36 +541,45 @@ internal class AvFoundationKMPlayerBackend internal constructor(
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
+        if (!closedFlag.compareAndSet(expectedValue = false, newValue = true)) return
         audioPlayer?.pause()
         player.pause()
         clearRawDelegates()
-        analyzer?.close()
-        attachJob?.cancel()
-        audioCaptureJob?.cancel()
-        runBlocking {
-            attachJob?.join()
-            audioCaptureJob?.join()
-        }
-        scope.cancel()
+        val activeAnalyzer = analyzer
+        analyzer = null
+        activeAnalyzer?.close()
+        val pendingAttach = attachJob
+        val pendingCapture = audioCaptureJob
+        attachJob = null
+        audioCaptureJob = null
+        pendingAttach?.cancel()
+        pendingCapture?.cancel()
         cleanupObservers()
         val item = currentAudioItem
         currentAudioItem = null
         currentVideoItem = null
-        tapLock.doLocked {
-            audioTapAttached = false
-            audioTap?.let { tap ->
-                kmplayer_av_audio_tap_detach(tap, item?.let { interpretCPointer<COpaque>(it.objcPtr()) })
-                kmplayer_av_audio_tap_destroy(tap)
-            }
-            audioTap = null
-        }
         audioPlayer?.replaceCurrentItemWithPlayerItem(null)
         audioPlayer = null
         player.replaceCurrentItemWithPlayerItem(null)
         mutableState.update {
             it.copy(mediaStatus = KMMediaStatus.Released, playWhenReady = false, isBuffering = false)
+        }
+        CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+            try {
+                activeAnalyzer?.awaitClosed()
+                pendingAttach?.join()
+                pendingCapture?.join()
+                scope.cancel()
+            } finally {
+                tapLock.doLocked {
+                    audioTapAttached = false
+                    audioTap?.let { tap ->
+                        kmplayer_av_audio_tap_detach(tap, item?.let { interpretCPointer<COpaque>(it.objcPtr()) })
+                        kmplayer_av_audio_tap_destroy(tap)
+                    }
+                    audioTap = null
+                }
+            }
         }
     }
 

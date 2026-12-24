@@ -42,6 +42,7 @@ internal const val KM_PLAYER_MAX_VOLUME: Double = 1000.0
 public enum class KMMediaSourceType {
     Auto,
     Hls,
+    Dash,
 }
 
 /** Video scaling policy shared by native and Compose surfaces. */
@@ -128,6 +129,13 @@ public data class KMMediaSource(
                 uri.substringBefore('?').substringBefore('#').endsWith(".m3u8", ignoreCase = true)
             )
 
+    public val isDash: Boolean
+        get() = !isRaw && !isMerged && (
+            type == KMMediaSourceType.Dash ||
+                mimeType.equals("application/dash+xml", ignoreCase = true) ||
+                uri.substringBefore('?').substringBefore('#').endsWith(".mpd", ignoreCase = true)
+            )
+
     public companion object {
         public fun raw(
             stream: KMByteStream,
@@ -165,6 +173,7 @@ public data class KMPlayerCapabilities(
     val audio: Boolean = true,
     val video: Boolean = true,
     val hls: Boolean,
+    val dash: Boolean = false,
     val seeking: Boolean = true,
     val playbackRate: Boolean = true,
     val nativeVideoSurface: Boolean = true,
@@ -172,6 +181,16 @@ public data class KMPlayerCapabilities(
     val customHeaders: Boolean = true,
     val rawByteStream: Boolean = true,
     val mergedSources: Boolean = true,
+)
+
+public data class KMAudioStreamInfo(
+    val bitrateBps: Int? = null,
+    val bitrateEstimated: Boolean = false,
+    val sampleRateHz: Int? = null,
+    val bitDepth: Int? = null,
+    val channelCount: Int? = null,
+    val codec: String? = null,
+    val mimeType: String? = null,
 )
 
 public data class KMPlayerState(
@@ -191,6 +210,8 @@ public data class KMPlayerState(
     val videoWidth: Int? = null,
     val videoHeight: Int? = null,
     val isLive: Boolean = false,
+    val audioInfo: KMAudioStreamInfo? = null,
+    val estimatedBandwidthBps: Long? = null,
     val error: KMPlayerError? = null,
 ) {
     public val isPlaying: Boolean
