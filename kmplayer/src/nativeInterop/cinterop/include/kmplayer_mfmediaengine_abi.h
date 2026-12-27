@@ -126,6 +126,13 @@ struct KMIMFMediaEngine : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE OnVideoStreamTick(LONGLONG *time) = 0;
 };
 
+struct KMIMFMediaEngineEx : public KMIMFMediaEngine {
+    virtual HRESULT STDMETHODCALLTYPE SetSourceFromByteStream(
+        IMFByteStream *byte_stream,
+        BSTR url
+    ) = 0;
+};
+
 struct KMIMFMediaEngineNotify : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE EventNotify(DWORD event, DWORD_PTR param1, DWORD param2) = 0;
 };

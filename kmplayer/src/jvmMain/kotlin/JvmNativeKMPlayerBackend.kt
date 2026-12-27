@@ -561,7 +561,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
                     if (mutableState.value.playWhenReady && videoEnabled && videoSourceLoaded) {
                         handle?.let(bridge::player_play)
                     }
-                    mutableState.update { it.copy(isBuffering = videoEnabled && videoBuffering) }
+                    refreshMergedProgress(audio, handle, isBuffering = videoEnabled && videoBuffering)
                 }
             }
         }
@@ -596,9 +596,13 @@ internal class JvmNativeKMPlayerBackend private constructor(
             }
         }
         if (mutableState.value.mediaStatus != KMMediaStatus.Error) {
-            mutableState.update {
-                it.copy(mediaStatus = KMMediaStatus.Ready, isBuffering = videoEnabled && videoBuffering, error = null)
-            }
+            refreshMergedProgress(
+                audio = audio,
+                video = handle,
+                mediaStatus = KMMediaStatus.Ready,
+                isBuffering = videoEnabled && videoBuffering,
+                clearError = true,
+            )
             if (firstLoad) mutableEvents.tryEmit(KMPlayerEvent.MediaLoaded)
         }
     }
@@ -649,8 +653,14 @@ internal class JvmNativeKMPlayerBackend private constructor(
         }
     }
 
-    private fun refreshMergedProgress(audio: Pointer, video: Pointer?) {
-        if (mutableState.value.mediaStatus !in setOf(KMMediaStatus.Ready, KMMediaStatus.Opening)) return
+    private fun refreshMergedProgress(
+        audio: Pointer,
+        video: Pointer?,
+        mediaStatus: KMMediaStatus? = null,
+        isBuffering: Boolean? = null,
+        clearError: Boolean = false,
+    ) {
+        if (mediaStatus == null && mutableState.value.mediaStatus !in setOf(KMMediaStatus.Ready, KMMediaStatus.Opening)) return
         val position = bridge.player_position_ms(audio).coerceAtLeast(0)
         val pending = pendingSeek
         val seeking = pending != null && abs(position - pending.first) > 500 && System.nanoTime() - pending.second < 5_000_000_000L
@@ -660,6 +670,9 @@ internal class JvmNativeKMPlayerBackend private constructor(
         val duration = listOfNotNull(audioDur, videoDur).maxOrNull()
         mutableState.update {
             it.copy(
+                mediaStatus = mediaStatus ?: it.mediaStatus,
+                isBuffering = isBuffering ?: it.isBuffering,
+                error = if (clearError) null else it.error,
                 position = if (seeking || pendingRestore != null) it.position else position.milliseconds,
                 duration = duration?.milliseconds,
                 bufferedPosition = bridge.player_buffered_end_ms(audio).takeIf { value -> value >= 0 }?.milliseconds,
@@ -685,7 +698,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
                 }
                 3 -> reportError("native-playback", nativeError())
                 4 -> mutableState.update { it.copy(isBuffering = true) }
-                5 -> mutableState.update { it.copy(isBuffering = false) }
+                5 -> refreshProgress(player, isBuffering = false)
             }
         }
     }
@@ -710,19 +723,32 @@ internal class JvmNativeKMPlayerBackend private constructor(
         if (saved.mediaStatus == KMMediaStatus.Idle) return
         if (saved.playWhenReady && bridge.player_play(player) == 0) reportError("native-play", "$kind could not start playback")
         if (mutableState.value.mediaStatus != KMMediaStatus.Error) {
-            mutableState.update { it.copy(mediaStatus = KMMediaStatus.Ready, isBuffering = false, error = null) }
+            refreshProgress(
+                player = player,
+                mediaStatus = KMMediaStatus.Ready,
+                isBuffering = false,
+                clearError = true,
+            )
             if (firstLoad) mutableEvents.tryEmit(KMPlayerEvent.MediaLoaded)
         }
     }
 
-    private fun refreshProgress(player: Pointer) {
-        if (mutableState.value.mediaStatus !in setOf(KMMediaStatus.Ready, KMMediaStatus.Opening)) return
+    private fun refreshProgress(
+        player: Pointer,
+        mediaStatus: KMMediaStatus? = null,
+        isBuffering: Boolean? = null,
+        clearError: Boolean = false,
+    ) {
+        if (mediaStatus == null && mutableState.value.mediaStatus !in setOf(KMMediaStatus.Ready, KMMediaStatus.Opening)) return
         val position = bridge.player_position_ms(player).coerceAtLeast(0)
         val pending = pendingSeek
         val seeking = pending != null && abs(position - pending.first) > 500 && System.nanoTime() - pending.second < 5_000_000_000L
         if (!seeking) pendingSeek = null
         mutableState.update {
             it.copy(
+                mediaStatus = mediaStatus ?: it.mediaStatus,
+                isBuffering = isBuffering ?: it.isBuffering,
+                error = if (clearError) null else it.error,
                 position = if (seeking || pendingRestore != null) it.position else position.milliseconds,
                 duration = bridge.player_duration_ms(player).takeIf { value -> value > 0 }?.milliseconds,
                 bufferedPosition = bridge.player_buffered_end_ms(player).takeIf { value -> value >= 0 }?.milliseconds,

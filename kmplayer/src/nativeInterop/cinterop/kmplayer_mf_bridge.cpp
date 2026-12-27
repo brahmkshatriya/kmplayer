@@ -232,6 +232,190 @@ static std::string km_percent_decode(const std::string &value) {
     return out;
 }
 
+static bool km_is_ascii_alpha(char ch) {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+}
+
+static bool km_is_wide_ascii_alpha(wchar_t ch) {
+    return (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z');
+}
+
+static bool km_starts_with_file_scheme(const std::string &uri) {
+    return uri.size() >= 7 && km_equals_ignore_case(uri.substr(0, 7), "file://");
+}
+
+static bool km_is_windows_local_path(const std::string &uri) {
+    if (uri.size() >= 3 && km_is_ascii_alpha(uri[0]) && uri[1] == ':' && (uri[2] == '\\' || uri[2] == '/')) {
+        return true;
+    }
+    return uri.size() >= 2 && uri[0] == '\\' && uri[1] == '\\';
+}
+
+static std::wstring km_extract_wide_ascii_extension(const std::wstring &path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    const size_t name_start = slash == std::wstring::npos ? 0 : slash + 1;
+    const size_t dot = path.rfind(L'.');
+    if (dot == std::wstring::npos || dot <= name_start) return std::wstring();
+    const size_t ext_len = path.size() - dot;
+    if (ext_len < 2 || ext_len > 10) return std::wstring();
+    std::wstring ext;
+    ext.reserve(ext_len);
+    ext.push_back(L'.');
+    for (size_t i = dot + 1; i < path.size(); ++i) {
+        const wchar_t ch = path[i];
+        if (ch >= L'A' && ch <= L'Z') {
+            ext.push_back(static_cast<wchar_t>(ch - L'A' + L'a'));
+        } else if ((ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9')) {
+            ext.push_back(ch);
+        } else {
+            return std::wstring();
+        }
+    }
+    return ext;
+}
+
+static std::wstring km_to_win32_open_path(const std::wstring &path) {
+    if (path.rfind(L"\\\\?\\", 0) == 0 || path.rfind(L"\\\\.\\", 0) == 0) {
+        return path;
+    }
+    if (path.size() < 248) {
+        return path;
+    }
+    if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\') {
+        return L"\\\\?\\UNC\\" + path.substr(2);
+    }
+    if (path.size() >= 3 && km_is_wide_ascii_alpha(path[0]) && path[1] == L':' && path[2] == L'\\') {
+        return L"\\\\?\\" + path;
+    }
+    return path;
+}
+
+static std::wstring km_decode_file_uri_body_to_wide(const std::string &body) {
+    if (body.empty()) return std::wstring();
+    bool is_unc = false;
+    std::string raw_path = body;
+    if (raw_path[0] == '/') {
+        is_unc = false;
+    } else if (raw_path.size() >= 10 && km_equals_ignore_case(raw_path.substr(0, 10), "localhost/")) {
+        raw_path = raw_path.substr(9);
+    } else {
+        is_unc = true;
+    }
+
+    std::string decoded = km_percent_decode(raw_path);
+    if (decoded.empty()) return std::wstring();
+    if (is_unc) {
+        decoded = "//" + decoded;
+    } else if (decoded.size() >= 3 && decoded[0] == '/' && km_is_ascii_alpha(decoded[1]) && decoded[2] == ':') {
+        decoded.erase(0, 1);
+    }
+    for (char &ch : decoded) {
+        if (ch == '/') ch = '\\';
+    }
+    return km_utf8_to_wide(decoded.c_str());
+}
+
+static bool km_try_local_file_path_from_uri(
+    const std::string &uri_utf8,
+    std::wstring &out_open_path,
+    std::wstring &out_url_hint
+) {
+    std::wstring wide_path;
+    if (km_starts_with_file_scheme(uri_utf8)) {
+        const std::string body = uri_utf8.substr(7);
+        const size_t qf = body.find_first_of("?#");
+        if (qf == std::string::npos) {
+            wide_path = km_decode_file_uri_body_to_wide(body);
+        } else {
+            const std::wstring full_candidate = km_decode_file_uri_body_to_wide(body);
+            const std::wstring full_open = km_to_win32_open_path(full_candidate);
+            if (!full_open.empty() && GetFileAttributesW(full_open.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                wide_path = full_candidate;
+            } else {
+                wide_path = km_decode_file_uri_body_to_wide(body.substr(0, qf));
+            }
+        }
+    } else if (km_is_windows_local_path(uri_utf8)) {
+        wide_path = km_utf8_to_wide(uri_utf8.c_str());
+        for (wchar_t &ch : wide_path) {
+            if (ch == L'/') ch = L'\\';
+        }
+    } else {
+        return false;
+    }
+
+    if (wide_path.empty()) return false;
+    out_open_path = km_to_win32_open_path(wide_path);
+    out_url_hint = L"file:///media" + km_extract_wide_ascii_extension(wide_path);
+    return true;
+}
+
+static int km_load_local_file(
+    kmplayer_mf_player *player,
+    const std::wstring &open_path,
+    const std::wstring &url_hint,
+    int play_when_ready
+) {
+    // IMFMediaEngine::SetSource parses file:/// URIs via legacy Win32 URL unescaping that
+    // corrupts UTF-8 percent-encoded non-ASCII characters (e.g. %E2%80%A6 -> ERROR_FILE_NOT_FOUND).
+    // Opening the decoded UTF-16 path directly via MFCreateFile + SetSourceFromByteStream
+    // supports full Unicode filenames, reserved characters (#, %, ?), UNC shares, and long paths.
+    KMIMFMediaEngineEx *engine_ex = nullptr;
+    HRESULT hr = player->engine->QueryInterface(
+        KM_IID_IMFMediaEngineEx,
+        reinterpret_cast<void **>(&engine_ex)
+    );
+    if (FAILED(hr) || !engine_ex) {
+        player->engine->SetPreload(KM_MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
+        player->engine->SetAutoPlay(play_when_ready ? TRUE : FALSE);
+        BSTR source = SysAllocStringLen(open_path.data(), static_cast<UINT>(open_path.size()));
+        if (!source) return 0;
+        if (player->audio_tap) player->audio_tap->reset();
+        hr = player->engine->SetSource(source);
+        SysFreeString(source);
+        return SUCCEEDED(hr) ? 1 : 0;
+    }
+
+    IMFByteStream *byte_stream = nullptr;
+    hr = MFCreateFile(
+        MF_ACCESSMODE_READ,
+        MF_OPENMODE_FAIL_IF_NOT_EXIST,
+        MF_FILEFLAGS_NONE,
+        open_path.c_str(),
+        &byte_stream
+    );
+    if (hr == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)) {
+        // MF_FILEFLAGS_ALLOW_WRITE_SHARING (0x2, Windows 8+) allows reading files opened for write.
+        hr = MFCreateFile(
+            MF_ACCESSMODE_READ,
+            MF_OPENMODE_FAIL_IF_NOT_EXIST,
+            static_cast<MF_FILE_FLAGS>(0x2),
+            open_path.c_str(),
+            &byte_stream
+        );
+    }
+    if (FAILED(hr) || !byte_stream) {
+        engine_ex->Release();
+        InterlockedExchange(&player->last_error, static_cast<LONG>(hr));
+        return 0;
+    }
+
+    player->engine->SetPreload(KM_MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
+    player->engine->SetAutoPlay(play_when_ready ? TRUE : FALSE);
+    BSTR hint = SysAllocStringLen(url_hint.data(), static_cast<UINT>(url_hint.size()));
+    if (!hint) {
+        byte_stream->Release();
+        engine_ex->Release();
+        return 0;
+    }
+    if (player->audio_tap) player->audio_tap->reset();
+    hr = engine_ex->SetSourceFromByteStream(byte_stream, hint);
+    SysFreeString(hint);
+    byte_stream->Release();
+    engine_ex->Release();
+    return SUCCEEDED(hr) ? 1 : 0;
+}
+
 static std::string km_resolve_http_url(const std::string &base_url, const std::string &raw_ref) {
     const std::string ref = km_trim_ascii(raw_ref);
     if (ref.empty()) return base_url;
@@ -1228,18 +1412,19 @@ HRESULT STDMETHODCALLTYPE KMMediaEngineNotify::EventNotify(DWORD event, DWORD_PT
     if (!player) { ReleaseSRWLockShared(&owner_lock_); return S_OK; }
 
     switch (event) {
-        case KM_MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
         case KM_MF_MEDIA_ENGINE_EVENT_LOADEDDATA:
         case KM_MF_MEDIA_ENGINE_EVENT_CANPLAY:
         case KM_MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH:
         case KM_MF_MEDIA_ENGINE_EVENT_PLAYING:
             km_queue(player, KM_PENDING_READY | KM_PENDING_BUFFERING_ENDED);
             break;
+        case KM_MF_MEDIA_ENGINE_EVENT_SEEKING:
         case KM_MF_MEDIA_ENGINE_EVENT_WAITING:
         case KM_MF_MEDIA_ENGINE_EVENT_STALLED:
         case KM_MF_MEDIA_ENGINE_EVENT_BUFFERINGSTARTED:
             km_queue(player, KM_PENDING_BUFFERING_STARTED);
             break;
+        case KM_MF_MEDIA_ENGINE_EVENT_SEEKED:
         case KM_MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED:
             km_queue(player, KM_PENDING_BUFFERING_ENDED);
             break;
@@ -1478,9 +1663,16 @@ int kmplayer_mf_player_load_with_headers(
         }
     }
 
+    std::wstring local_open_path;
+    std::wstring local_url_hint;
+    if (km_try_local_file_path_from_uri(effective_uri, local_open_path, local_url_hint)) {
+        return km_load_local_file(player, local_open_path, local_url_hint, play_when_ready);
+    }
+
     const std::wstring uri = km_utf8_to_wide(effective_uri.c_str());
     if (uri.empty()) return 0;
 
+    player->engine->SetPreload(KM_MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
     player->engine->SetAutoPlay(play_when_ready ? TRUE : FALSE);
     BSTR source = SysAllocStringLen(uri.data(), static_cast<UINT>(uri.size()));
     if (!source) return 0;
@@ -1535,6 +1727,7 @@ int kmplayer_mf_player_load_raw(
         return 0;
     }
 
+    player->engine->SetPreload(KM_MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
     player->engine->SetAutoPlay(play_when_ready ? TRUE : FALSE);
     BSTR source = SysAllocStringLen(uri.data(), static_cast<UINT>(uri.size()));
     if (!source) {
