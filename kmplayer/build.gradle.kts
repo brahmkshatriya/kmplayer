@@ -142,6 +142,8 @@ private fun KotlinNativeTarget.configureMediaFoundationInterop() {
         "src/nativeInterop/cinterop/include/kmplayer_mf_bridge.h",
         "src/nativeInterop/cinterop/include/kmplayer_mfmediaengine_abi.h",
         "src/nativeInterop/cinterop/include/kmplayer_mf_audio_tap_impl.h",
+        "src/nativeInterop/cinterop/include/kmplayer_mf_flac_stream_impl.h",
+        "src/nativeInterop/cinterop/include/kmplayer_mf_hls_proxy_impl.h",
     )
 
     val compileBridge = project.tasks.register<Exec>("compileKMPlayerMediaFoundationBridge$suffix") {

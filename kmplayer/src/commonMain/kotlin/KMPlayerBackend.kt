@@ -18,6 +18,9 @@ internal interface KMPlayerBackend : AutoCloseable {
     val events: SharedFlow<KMPlayerEvent>
     val capabilities: KMPlayerCapabilities
 
+    /** Queries the backend's exact current playback position on demand when supported. */
+    fun livePosition(): Duration = state.value.position
+
     suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit>
     fun play(): KMResult<Unit>
     fun pause(): KMResult<Unit>

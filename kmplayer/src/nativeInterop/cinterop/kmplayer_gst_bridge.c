@@ -68,14 +68,130 @@ struct kmplayer_gst_player {
     kmplayer_gst_raw_source *playbin_raw;
     GMutex bus_lock;
     GMutex audio_info_lock;
+    GMutex missing_plugins_lock;
     int audio_bitrate_bps;
     int audio_sample_rate_hz;
     int audio_bit_depth;
     int audio_channel_count;
     char audio_codec[128];
+    char missing_plugins[1024];
     gulong source_setup_handler;
     gulong deep_element_handler;
 };
+
+static void kmplayer_gst_reset_missing_plugins(kmplayer_gst_player *player) {
+    if (!player) return;
+    g_mutex_lock(&player->missing_plugins_lock);
+    player->missing_plugins[0] = '\0';
+    g_mutex_unlock(&player->missing_plugins_lock);
+}
+
+static void kmplayer_gst_format_missing_caps(const GstCaps *caps, char *out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    if (!caps || gst_caps_is_empty(caps)) return;
+    const GstStructure *cs = gst_caps_get_structure(caps, 0);
+    const char *media_type = cs ? gst_structure_get_name(cs) : NULL;
+    if (media_type && media_type[0]) {
+        gint mpeg_version = 0;
+        gint layer = 0;
+        const gboolean has_mpeg = gst_structure_get_int(cs, "mpegversion", &mpeg_version);
+        const gboolean has_layer = gst_structure_get_int(cs, "layer", &layer);
+        if (has_mpeg && has_layer) {
+            g_snprintf(out, out_size, "%s, mpegversion=%d, layer=%d", media_type, mpeg_version, layer);
+        } else if (has_mpeg) {
+            g_snprintf(out, out_size, "%s, mpegversion=%d", media_type, mpeg_version);
+        } else if (has_layer) {
+            g_snprintf(out, out_size, "%s, layer=%d", media_type, layer);
+        } else {
+            g_strlcpy(out, media_type, out_size);
+        }
+        return;
+    }
+    gchar *caps_str = gst_caps_to_string(caps);
+    if (caps_str) {
+        g_strlcpy(out, caps_str, out_size);
+        g_free(caps_str);
+    }
+}
+
+static void kmplayer_gst_record_missing_plugin(kmplayer_gst_player *player, const GstStructure *s) {
+    if (!player || !s || !gst_structure_has_name(s, "missing-plugin")) return;
+    const char *type = gst_structure_get_string(s, "type");
+    const char *name = gst_structure_get_string(s, "name");
+    char detail_buf[256];
+    detail_buf[0] = '\0';
+
+    const GValue *detail_val = gst_structure_get_value(s, "detail");
+    if (detail_val) {
+        if (G_VALUE_HOLDS_STRING(detail_val)) {
+            const char *ds = g_value_get_string(detail_val);
+            if (ds) g_strlcpy(detail_buf, ds, sizeof(detail_buf));
+        } else if (GST_VALUE_HOLDS_CAPS(detail_val)) {
+            kmplayer_gst_format_missing_caps(gst_value_get_caps(detail_val), detail_buf, sizeof(detail_buf));
+        } else {
+            gchar *serialized = gst_value_serialize(detail_val);
+            if (serialized) {
+                g_strlcpy(detail_buf, serialized, sizeof(detail_buf));
+                g_free(serialized);
+            }
+        }
+    }
+
+    const char *kind = (type && type[0]) ? type : "plugin";
+    char entry[384];
+    if (name && name[0] && detail_buf[0] && g_ascii_strcasecmp(name, detail_buf) != 0) {
+        g_snprintf(entry, sizeof(entry), "%s: %s (%s)", kind, name, detail_buf);
+    } else if (name && name[0]) {
+        g_snprintf(entry, sizeof(entry), "%s: %s", kind, name);
+    } else if (detail_buf[0]) {
+        g_snprintf(entry, sizeof(entry), "%s: %s", kind, detail_buf);
+    } else {
+        g_snprintf(entry, sizeof(entry), "%s", kind);
+    }
+
+    g_mutex_lock(&player->missing_plugins_lock);
+    if (!strstr(player->missing_plugins, entry)) {
+        if (player->missing_plugins[0] != '\0') {
+            g_strlcat(player->missing_plugins, "; ", sizeof(player->missing_plugins));
+        }
+        g_strlcat(player->missing_plugins, entry, sizeof(player->missing_plugins));
+    }
+    g_mutex_unlock(&player->missing_plugins_lock);
+}
+
+static void kmplayer_gst_format_error_message(
+    kmplayer_gst_player *player,
+    const GError *error,
+    const gchar *debug,
+    char *message,
+    size_t message_size
+) {
+    const char *base = (error && error->message && error->message[0])
+        ? error->message
+        : "GStreamer playback error";
+    char missing[1024];
+    missing[0] = '\0';
+    if (player) {
+        g_mutex_lock(&player->missing_plugins_lock);
+        g_strlcpy(missing, player->missing_plugins, sizeof(missing));
+        g_mutex_unlock(&player->missing_plugins_lock);
+    }
+    if (!message || message_size == 0) return;
+    if (missing[0] != '\0') {
+        g_snprintf(message, message_size, "%s (missing: %s)", base, missing);
+        return;
+    }
+    const gboolean is_missing_plugin =
+        error && error->domain == GST_CORE_ERROR && error->code == GST_CORE_ERROR_MISSING_PLUGIN;
+    if (is_missing_plugin && debug && debug[0]) {
+        const char *detail = strstr(debug, ": ");
+        const char *hint = (detail && detail[2]) ? (detail + 2) : debug;
+        g_snprintf(message, message_size, "%s (%s)", base, hint);
+        return;
+    }
+    g_strlcpy(message, base, message_size);
+}
 
 static void kmplayer_gst_reset_audio_info(kmplayer_gst_player *player) {
     if (!player) return;
@@ -639,6 +755,7 @@ kmplayer_gst_player *kmplayer_gst_player_create(int audio_only, char *error_mess
     g_mutex_init(&player->bus_lock);
     g_mutex_init(&player->pcm_lock);
     g_mutex_init(&player->audio_info_lock);
+    g_mutex_init(&player->missing_plugins_lock);
     player->merged_audio_cfg.headers = &player->merged_audio_headers;
     player->merged_video_cfg.headers = &player->merged_video_headers;
     player->speed = 1.0;
@@ -738,6 +855,7 @@ void kmplayer_gst_player_destroy(kmplayer_gst_player *player) {
     g_mutex_clear(&player->bus_lock);
     g_mutex_clear(&player->pcm_lock);
     g_mutex_clear(&player->audio_info_lock);
+    g_mutex_clear(&player->missing_plugins_lock);
     if (player->playbin) gst_object_unref(player->playbin);
     free(player);
 }
@@ -755,6 +873,7 @@ int kmplayer_gst_player_load_with_headers(
     gst_element_set_state(player->playbin, GST_STATE_NULL);
     kmplayer_gst_clear_playbin_raw(player);
     kmplayer_gst_reset_audio_info(player);
+    kmplayer_gst_reset_missing_plugins(player);
     if (player->last_sample) {
         gst_sample_unref(player->last_sample);
         player->last_sample = NULL;
@@ -786,6 +905,7 @@ int kmplayer_gst_player_load_raw(
     gst_element_set_state(player->playbin, GST_STATE_NULL);
     kmplayer_gst_clear_playbin_raw(player);
     kmplayer_gst_reset_audio_info(player);
+    kmplayer_gst_reset_missing_plugins(player);
     if (player->last_sample) {
         gst_sample_unref(player->last_sample);
         player->last_sample = NULL;
@@ -837,6 +957,7 @@ int kmplayer_gst_player_load_merged(
     gst_element_set_state(player->playbin, GST_STATE_NULL);
     kmplayer_gst_clear_playbin_raw(player);
     kmplayer_gst_reset_audio_info(player);
+    kmplayer_gst_reset_missing_plugins(player);
     if (player->last_sample) {
         gst_sample_unref(player->last_sample);
         player->last_sample = NULL;
@@ -977,6 +1098,7 @@ int kmplayer_gst_player_pause(kmplayer_gst_player *player) {
 int kmplayer_gst_player_stop(kmplayer_gst_player *player) {
     if (!player) return 0;
     kmplayer_gst_reset_audio_info(player);
+    kmplayer_gst_reset_missing_plugins(player);
     return gst_element_set_state(kmplayer_active_pipeline(player), GST_STATE_READY) != GST_STATE_CHANGE_FAILURE;
 }
 
@@ -1305,86 +1427,127 @@ int kmplayer_gst_player_poll_event(
     if (!bus) return KMPLAYER_GST_EVENT_NONE;
     if (value) *value = 0;
 
-    GstMessage *event = gst_bus_timed_pop_filtered(
-        bus,
-        (GstClockTime)timeout_ms * GST_MSECOND,
-        GST_MESSAGE_ERROR |
-        GST_MESSAGE_EOS |
-        GST_MESSAGE_ASYNC_DONE |
-        GST_MESSAGE_BUFFERING |
-        GST_MESSAGE_TAG
-    );
-    gst_object_unref(bus);
-    if (!event) return KMPLAYER_GST_EVENT_NONE;
-
+    const gint64 deadline_us = timeout_ms > 0 ? (g_get_monotonic_time() + (gint64)timeout_ms * 1000) : 0;
     int result = KMPLAYER_GST_EVENT_NONE;
-    switch (GST_MESSAGE_TYPE(event)) {
-        case GST_MESSAGE_ERROR: {
-            GError *error = NULL;
-            gchar *debug = NULL;
-            gst_message_parse_error(event, &error, &debug);
-            kmplayer_copy_message(message, message_size, error ? error->message : "GStreamer playback error");
-            if (error) g_error_free(error);
-            g_free(debug);
-            result = KMPLAYER_GST_EVENT_ERROR;
-            break;
+
+    for (;;) {
+        GstClockTime wait_ns = 0;
+        if (timeout_ms > 0) {
+            const gint64 remaining_us = deadline_us - g_get_monotonic_time();
+            if (remaining_us <= 0) break;
+            wait_ns = (GstClockTime)remaining_us * GST_USECOND;
         }
-        case GST_MESSAGE_EOS:
-            result = KMPLAYER_GST_EVENT_ENDED;
-            break;
-        case GST_MESSAGE_ASYNC_DONE:
-            result = KMPLAYER_GST_EVENT_READY;
-            break;
-        case GST_MESSAGE_BUFFERING: {
-            gint percent = 0;
-            gst_message_parse_buffering(event, &percent);
-            if (value) *value = percent;
-            result = KMPLAYER_GST_EVENT_BUFFERING;
-            break;
-        }
-        case GST_MESSAGE_TAG: {
-            GstTagList *tags = NULL;
-            gst_message_parse_tag(event, &tags);
-            int audio_updated = 0;
-            if (tags) {
-                guint bitrate = 0;
-                guint nominal_bitrate = 0;
-                gchar *audio_codec = NULL;
-                const gboolean has_bitrate = gst_tag_list_get_uint(tags, GST_TAG_BITRATE, &bitrate);
-                const gboolean has_nominal = gst_tag_list_get_uint(tags, GST_TAG_NOMINAL_BITRATE, &nominal_bitrate);
-                const gboolean has_codec = gst_tag_list_get_string(tags, GST_TAG_AUDIO_CODEC, &audio_codec);
-                if (has_bitrate || has_nominal || has_codec) {
-                    g_mutex_lock(&player->audio_info_lock);
-                    if (has_bitrate && bitrate > 0) {
-                        player->audio_bitrate_bps = (int)bitrate;
-                        audio_updated = 1;
-                    } else if (has_nominal && nominal_bitrate > 0 && player->audio_bitrate_bps <= 0) {
-                        player->audio_bitrate_bps = (int)nominal_bitrate;
-                        audio_updated = 1;
-                    }
-                    if (has_codec && audio_codec && audio_codec[0]) {
-                        kmplayer_copy_message(player->audio_codec, sizeof(player->audio_codec), audio_codec);
-                        audio_updated = 1;
-                    }
-                    g_mutex_unlock(&player->audio_info_lock);
+
+        GstMessage *event = gst_bus_timed_pop_filtered(
+            bus,
+            wait_ns,
+            GST_MESSAGE_ERROR |
+            GST_MESSAGE_EOS |
+            GST_MESSAGE_ASYNC_DONE |
+            GST_MESSAGE_BUFFERING |
+            GST_MESSAGE_TAG |
+            GST_MESSAGE_DURATION_CHANGED |
+            GST_MESSAGE_CLOCK_LOST |
+            GST_MESSAGE_STATE_CHANGED |
+            GST_MESSAGE_ELEMENT
+        );
+        if (!event) break;
+
+        switch (GST_MESSAGE_TYPE(event)) {
+            case GST_MESSAGE_ELEMENT: {
+                kmplayer_gst_record_missing_plugin(player, gst_message_get_structure(event));
+                break;
+            }
+            case GST_MESSAGE_ERROR: {
+                GError *error = NULL;
+                gchar *debug = NULL;
+                gst_message_parse_error(event, &error, &debug);
+                kmplayer_gst_format_error_message(player, error, debug, message, message_size);
+                if (error) g_error_free(error);
+                g_free(debug);
+                result = KMPLAYER_GST_EVENT_ERROR;
+                break;
+            }
+            case GST_MESSAGE_EOS:
+                result = KMPLAYER_GST_EVENT_ENDED;
+                break;
+            case GST_MESSAGE_ASYNC_DONE:
+                result = KMPLAYER_GST_EVENT_READY;
+                break;
+            case GST_MESSAGE_BUFFERING: {
+                gint percent = 0;
+                gst_message_parse_buffering(event, &percent);
+                if (value) *value = percent;
+                result = KMPLAYER_GST_EVENT_BUFFERING;
+                break;
+            }
+            case GST_MESSAGE_DURATION_CHANGED:
+                result = KMPLAYER_GST_EVENT_DURATION_CHANGED;
+                break;
+            case GST_MESSAGE_CLOCK_LOST:
+                result = KMPLAYER_GST_EVENT_CLOCK_LOST;
+                break;
+            case GST_MESSAGE_STATE_CHANGED: {
+                GstElement *pipe = kmplayer_active_pipeline(player);
+                GstState old_state = GST_STATE_VOID_PENDING;
+                GstState new_state = GST_STATE_VOID_PENDING;
+                GstState pending = GST_STATE_VOID_PENDING;
+                gst_message_parse_state_changed(event, &old_state, &new_state, &pending);
+                if (pipe && GST_MESSAGE_SRC(event) == GST_OBJECT(pipe) &&
+                    old_state != new_state && pending == GST_STATE_VOID_PENDING &&
+                    (new_state == GST_STATE_PLAYING || new_state == GST_STATE_PAUSED)) {
+                    if (value) *value = (new_state == GST_STATE_PLAYING) ? 1 : 0;
+                    result = KMPLAYER_GST_EVENT_STATE_CHANGED;
                 }
-                g_free(audio_codec);
+                break;
             }
-            gchar *title = NULL;
-            if (tags && gst_tag_list_get_string(tags, GST_TAG_TITLE, &title)) {
-                kmplayer_copy_message(message, message_size, title);
-                result = KMPLAYER_GST_EVENT_TITLE;
-            } else if (audio_updated) {
-                result = KMPLAYER_GST_EVENT_AUDIO_INFO;
+            case GST_MESSAGE_TAG: {
+                GstTagList *tags = NULL;
+                gst_message_parse_tag(event, &tags);
+                int audio_updated = 0;
+                if (tags) {
+                    guint bitrate = 0;
+                    guint nominal_bitrate = 0;
+                    gchar *audio_codec = NULL;
+                    const gboolean has_bitrate = gst_tag_list_get_uint(tags, GST_TAG_BITRATE, &bitrate);
+                    const gboolean has_nominal = gst_tag_list_get_uint(tags, GST_TAG_NOMINAL_BITRATE, &nominal_bitrate);
+                    const gboolean has_codec = gst_tag_list_get_string(tags, GST_TAG_AUDIO_CODEC, &audio_codec);
+                    if (has_bitrate || has_nominal || has_codec) {
+                        g_mutex_lock(&player->audio_info_lock);
+                        if (has_bitrate && bitrate > 0) {
+                            player->audio_bitrate_bps = (int)bitrate;
+                            audio_updated = 1;
+                        } else if (has_nominal && nominal_bitrate > 0 && player->audio_bitrate_bps <= 0) {
+                            player->audio_bitrate_bps = (int)nominal_bitrate;
+                            audio_updated = 1;
+                        }
+                        if (has_codec && audio_codec && audio_codec[0]) {
+                            kmplayer_copy_message(player->audio_codec, sizeof(player->audio_codec), audio_codec);
+                            audio_updated = 1;
+                        }
+                        g_mutex_unlock(&player->audio_info_lock);
+                    }
+                    g_free(audio_codec);
+                }
+                gchar *title = NULL;
+                if (tags && gst_tag_list_get_string(tags, GST_TAG_TITLE, &title)) {
+                    kmplayer_copy_message(message, message_size, title);
+                    result = KMPLAYER_GST_EVENT_TITLE;
+                } else if (audio_updated) {
+                    result = KMPLAYER_GST_EVENT_AUDIO_INFO;
+                }
+                g_free(title);
+                if (tags) gst_tag_list_unref(tags);
+                break;
             }
-            g_free(title);
-            if (tags) gst_tag_list_unref(tags);
-            break;
+            default:
+                break;
         }
-        default:
-            break;
+
+        gst_message_unref(event);
+        if (result != KMPLAYER_GST_EVENT_NONE) break;
     }
 
-    gst_message_unref(event);
+    gst_object_unref(bus);
     return result;
 }

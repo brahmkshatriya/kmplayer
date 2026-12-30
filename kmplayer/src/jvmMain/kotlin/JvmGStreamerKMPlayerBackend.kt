@@ -56,6 +56,7 @@ internal class JvmGStreamerKMPlayerBackend(
     @Volatile private var currentRawStream: KMByteStream? = null
     private var analyzer: KMGstreamerSpectrumAnalyzer? = null
     private var seekPending = false
+    private val missingPlugins = LinkedHashSet<String>()
     private data class PendingBusEvent(
         val epoch: Long,
         val event: () -> Unit,
@@ -129,10 +130,15 @@ internal class JvmGStreamerKMPlayerBackend(
             // Free the raw pointer: the bindings' GErrorStruct overload triggers
             // JNA's automatic structure read after g_error_free has freed it.
             val nativeError = PointerByReference()
-            GSTMESSAGE_API.gst_message_parse_error(message, nativeError, null as PointerByReference?)
-            val text = nativeError.value?.let { pointer ->
+            val nativeDebug = PointerByReference()
+            GSTMESSAGE_API.gst_message_parse_error(message, nativeError, nativeDebug)
+            val baseText = nativeError.value?.let { pointer ->
                 try { GErrorStruct(pointer).getMessage() } finally { GLIB_API.g_error_free(pointer) }
             } ?: "GStreamer playback failed"
+            val debugText = nativeDebug.value?.let { pointer ->
+                try { pointer.getString(0) } finally { GLIB_API.g_free(pointer) }
+            }
+            val text = formatGStreamerErrorMessage(baseText, debugText)
             val error = KMPlayerError("gstreamer", text)
             ({
                 if (mutableState.value.mediaStatus != KMMediaStatus.Error) {
@@ -173,15 +179,68 @@ internal class JvmGStreamerKMPlayerBackend(
         }
         MessageType.ELEMENT -> {
             val structure = message.structure
-            if (structure?.name != "spectrum") null else {
-                val magnitudes = structure.getValues(Float::class.javaObjectType, "magnitude").toFloatArray()
-                val rate = activeSpectrum?.getStaticPad("sink")?.use { pad ->
-                    pad.currentCaps?.use { it.getStructure(0).getInteger("rate") }
-                } ?: 0
-                { analyzer?.publish(rate, magnitudes) }
+            when (structure?.name) {
+                "missing-plugin" -> {
+                    recordMissingPlugin(structure)
+                    null
+                }
+                "spectrum" -> {
+                    val magnitudes = structure.getValues(Float::class.javaObjectType, "magnitude").toFloatArray()
+                    val rate = activeSpectrum?.getStaticPad("sink")?.use { pad ->
+                        pad.currentCaps?.use { it.getStructure(0).getInteger("rate") }
+                    } ?: 0
+                    { analyzer?.publish(rate, magnitudes) }
+                }
+                else -> null
             }
         }
         else -> null
+    }
+
+    private fun clearMissingPlugins() {
+        synchronized(missingPlugins) { missingPlugins.clear() }
+    }
+
+    private fun recordMissingPlugin(structure: Structure) {
+        val type = runCatching { structure.getString("type") }.getOrNull()?.takeIf { it.isNotBlank() } ?: "plugin"
+        val name = runCatching { structure.getString("name") }.getOrNull()?.takeIf { it.isNotBlank() }
+        val detail = formatMissingPluginDetail(structure)
+        val entry = when {
+            name != null && detail != null && !name.equals(detail, ignoreCase = true) -> "$type: $name ($detail)"
+            name != null -> "$type: $name"
+            detail != null -> "$type: $detail"
+            else -> type
+        }
+        synchronized(missingPlugins) { missingPlugins += entry }
+    }
+
+    private fun formatMissingPluginDetail(structure: Structure): String? {
+        val detailStr = runCatching { structure.getString("detail") }.getOrNull()?.takeIf { it.isNotBlank() }
+        if (detailStr != null) return detailStr
+        val rawValue = runCatching { structure.getValue("detail") }.getOrNull() ?: return null
+        val caps = rawValue as? Caps ?: return rawValue.toString().takeIf { it.isNotBlank() }
+        return runCatching {
+            if (caps.isEmpty) return@runCatching null
+            val cs = caps.getStructure(0)
+            val mediaType = cs.name.takeIf { it.isNotBlank() } ?: return@runCatching caps.toString()
+            val extras = buildList {
+                if (cs.hasIntField("mpegversion")) add("mpegversion=${cs.getInteger("mpegversion")}")
+                if (cs.hasIntField("layer")) add("layer=${cs.getInteger("layer")}")
+            }
+            if (extras.isEmpty()) mediaType else "$mediaType, ${extras.joinToString(", ")}"
+        }.getOrElse { caps.toString().takeIf { s -> s.isNotBlank() } }
+    }
+
+    private fun formatGStreamerErrorMessage(base: String, debug: String?): String {
+        val missing = synchronized(missingPlugins) { missingPlugins.toList() }
+        if (missing.isNotEmpty()) {
+            return "$base (missing: ${missing.joinToString("; ")})"
+        }
+        if (base.contains("missing", ignoreCase = true) && !debug.isNullOrBlank()) {
+            val hint = debug.substringAfter(": ", debug).trim()
+            if (hint.isNotEmpty()) return "$base ($hint)"
+        }
+        return base
     }
 
     private fun ready() {
@@ -208,6 +267,7 @@ internal class JvmGStreamerKMPlayerBackend(
             closeRawHolders()
             lastReadyStatus = KMMediaStatus.Idle
             seekPending = false
+            clearMissingPlugins()
             mutableFrames.value = null
             analyzer?.clear()
 
@@ -259,6 +319,7 @@ internal class JvmGStreamerKMPlayerBackend(
         closeRawHolders()
         lastReadyStatus = KMMediaStatus.Idle
         seekPending = false
+        clearMissingPlugins()
         mutableFrames.value = null
         analyzer?.clear()
 
@@ -535,6 +596,7 @@ internal class JvmGStreamerKMPlayerBackend(
         acceptingEvents = false
         generation++
         val result = checkState(activePipeline.stop())
+        clearMissingPlugins()
         analyzer?.clear()
         mutableFrames.value = null
         mutableState.update {

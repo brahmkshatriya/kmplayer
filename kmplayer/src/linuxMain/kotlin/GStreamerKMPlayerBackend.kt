@@ -21,10 +21,13 @@ import dev.brahmkshatriya.kmplayer.KMResult
 import dev.brahmkshatriya.kmplayer.KMVideoScale
 import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_AUDIO_INFO
 import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_BUFFERING
+import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_CLOCK_LOST
+import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_DURATION_CHANGED
 import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_ENDED
 import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_ERROR
 import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_NONE
 import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_READY
+import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_STATE_CHANGED
 import dev.brahmkshatriya.kmplayer.gstreamer.KMPLAYER_GST_EVENT_TITLE
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_audio_info
 import dev.brahmkshatriya.kmplayer.gstreamer.kmplayer_gst_player_audio_info
@@ -94,17 +97,36 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.math.abs
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
-private const val PROGRESS_REFRESH_MS = 100L
+private const val DRIFT_WATCHDOG_MS = 1_000L
+private const val IDLE_BUS_WAIT_MS = 1_000L
+private const val DRIFT_RESYNC_THRESHOLD_MS = 150L
+private const val BUFFER_PUBLISH_DELTA_MS = 2_000L
+
+private data class GstPositionAnchor(
+    val positionMs: Long = 0L,
+    val mark: TimeMark = TimeSource.Monotonic.markNow(),
+    val playing: Boolean = false,
+    val speed: Double = 1.0,
+) {
+    fun predictedPositionMs(): Long {
+        if (!playing) return positionMs
+        val elapsedMs = mark.elapsedNow().inWholeNanoseconds / 1_000_000.0
+        return (positionMs + elapsedMs * speed).toLong().coerceAtLeast(0L)
+    }
+}
 
 private class NativeHeaderArrays(
     val names: CPointer<CPointerVar<ByteVar>>?,
@@ -130,6 +152,13 @@ internal class GStreamerKMPlayerBackend(
     @Volatile private var currentAudioUri: String? = null
     @Volatile private var currentAudioMimeType: String? = null
     @Volatile private var currentKnownByteLength: Long? = null
+    @Volatile private var positionAnchor: GstPositionAnchor = GstPositionAnchor()
+
+    override fun livePosition(): Duration {
+        if (closed) return mutableState.value.position
+        val liveMs = kmplayer_gst_player_position_ms(handle)
+        return if (liveMs >= 0L) liveMs.milliseconds else mutableState.value.position
+    }
 
     override fun createAudioAnalyzer(config: KMAudioAnalyzerConfig): KMResult<KMAudioAnalyzer> {
         if (closed) return failure("released", "KMPlayer has been released")
@@ -188,14 +217,24 @@ internal class GStreamerKMPlayerBackend(
     }
 
     private val pollingJob: Job = scope.launch {
-        var lastProgress = TimeSource.Monotonic.markNow()
+        var lastWatchdog = TimeSource.Monotonic.markNow()
         while (isActive && !closed) {
-            val progressWaitMs = (PROGRESS_REFRESH_MS - lastProgress.elapsedNow().inWholeMilliseconds).coerceAtLeast(0L)
-            pollEvents(progressWaitMs.toUInt())
+            val state = mutableState.value
+            val active = state.isPlaying || state.isBuffering || state.mediaStatus == KMMediaStatus.Opening
+            val waitMs = if (active) {
+                (DRIFT_WATCHDOG_MS - lastWatchdog.elapsedNow().inWholeMilliseconds).coerceAtLeast(0L)
+            } else {
+                IDLE_BUS_WAIT_MS
+            }
+            pollEvents(waitMs.toUInt())
             if (!isActive || closed) break
-            if (lastProgress.elapsedNow().inWholeMilliseconds >= PROGRESS_REFRESH_MS) {
-                refreshProgress()
-                lastProgress = TimeSource.Monotonic.markNow()
+            val latest = mutableState.value
+            val stillActive = latest.isPlaying || latest.isBuffering || latest.mediaStatus == KMMediaStatus.Opening
+            if (stillActive && lastWatchdog.elapsedNow().inWholeMilliseconds >= DRIFT_WATCHDOG_MS) {
+                checkDriftAndMetadata()
+                lastWatchdog = TimeSource.Monotonic.markNow()
+            } else if (!stillActive) {
+                lastWatchdog = TimeSource.Monotonic.markNow()
             }
         }
     }
@@ -284,7 +323,7 @@ internal class GStreamerKMPlayerBackend(
         currentKnownByteLength = audioSource?.rawStream?.contentLength?.takeIf { it > 0L }
             ?: resolveLinuxFileSize(currentAudioUri)
         val previous = mutableState.value
-        mutableState.value = KMPlayerState(
+        val nextState = KMPlayerState(
             mediaStatus = KMMediaStatus.Opening,
             playWhenReady = playWhenReady,
             isBuffering = true,
@@ -292,6 +331,8 @@ internal class GStreamerKMPlayerBackend(
             muted = previous.muted,
             uri = source.uri,
         )
+        mutableState.value = nextState
+        recordAnchor(nextState)
         playbackClock.notifyChanged()
         KMResult.Success(Unit)
     }
@@ -314,7 +355,13 @@ internal class GStreamerKMPlayerBackend(
         kmplayer_gst_player_play(handle)
     }.also { result ->
         if (result is KMResult.Success) {
-            mutableState.update { it.copy(playWhenReady = true) }
+            val livePos = kmplayer_gst_player_position_ms(handle)
+            updateStateAndAnchor {
+                it.copy(
+                    playWhenReady = true,
+                    position = if (livePos >= 0L) livePos.milliseconds else it.position,
+                )
+            }
             playbackClock.notifyChanged()
         }
     }
@@ -323,7 +370,13 @@ internal class GStreamerKMPlayerBackend(
         kmplayer_gst_player_pause(handle)
     }.also { result ->
         if (result is KMResult.Success) {
-            mutableState.update { it.copy(playWhenReady = false) }
+            val livePos = kmplayer_gst_player_position_ms(handle)
+            updateStateAndAnchor {
+                it.copy(
+                    playWhenReady = false,
+                    position = if (livePos >= 0L) livePos.milliseconds else it.position,
+                )
+            }
             playbackClock.notifyChanged()
         }
     }
@@ -336,11 +389,12 @@ internal class GStreamerKMPlayerBackend(
             currentAudioUri = null
             currentAudioMimeType = null
             currentKnownByteLength = null
-            mutableState.update {
+            updateStateAndAnchor {
                 it.copy(
                     mediaStatus = KMMediaStatus.Idle,
                     playWhenReady = false,
                     isBuffering = false,
+                    position = Duration.ZERO,
                     audioInfo = null,
                 )
             }
@@ -350,12 +404,17 @@ internal class GStreamerKMPlayerBackend(
 
     override fun seekTo(position: Duration): KMResult<Unit> = nativeAction("gstreamer-seek") {
         clearSpectrum()
-        val wasBuffering = mutableState.value.isBuffering
+        val target = position.coerceAtLeast(Duration.ZERO)
+        val previous = mutableState.value
         // A flushing seek discards the current buffer. The bus may only report
         // the next buffering percentage after the new data starts arriving.
-        mutableState.update { it.copy(isBuffering = true) }
-        val accepted = kmplayer_gst_player_seek_ms(handle, position.inWholeMilliseconds.coerceAtLeast(0L))
-        if (accepted == 0) mutableState.update { it.copy(isBuffering = wasBuffering) }
+        updateStateAndAnchor { it.copy(isBuffering = true, position = target) }
+        val accepted = kmplayer_gst_player_seek_ms(handle, target.inWholeMilliseconds)
+        if (accepted == 0) {
+            updateStateAndAnchor {
+                it.copy(isBuffering = previous.isBuffering, position = previous.position)
+            }
+        }
         accepted
     }
 
@@ -382,7 +441,13 @@ internal class GStreamerKMPlayerBackend(
             kmplayer_gst_player_set_speed(handle, speed)
         }.also { result ->
             if (result is KMResult.Success) {
-                mutableState.update { it.copy(speed = speed) }
+                val livePos = kmplayer_gst_player_position_ms(handle)
+                updateStateAndAnchor {
+                    it.copy(
+                        speed = speed,
+                        position = if (livePos >= 0L) livePos.milliseconds else it.position,
+                    )
+                }
                 playbackClock.notifyChanged()
             }
         }
@@ -432,23 +497,90 @@ internal class GStreamerKMPlayerBackend(
         return if (block() != 0) KMResult.Success(Unit) else failure(code, "GStreamer operation failed")
     }
 
-    private fun refreshProgress() {
+    private fun recordAnchor(state: KMPlayerState) {
+        positionAnchor = GstPositionAnchor(
+            positionMs = state.position.inWholeMilliseconds.coerceAtLeast(0L),
+            mark = TimeSource.Monotonic.markNow(),
+            playing = state.isPlaying,
+            speed = state.speed,
+        )
+    }
+
+    private fun updateStateAndAnchor(transform: (KMPlayerState) -> KMPlayerState): KMPlayerState {
+        val updated = mutableState.updateAndGet(transform)
+        recordAnchor(updated)
+        return updated
+    }
+
+    private fun refreshAnchorSnapshot() {
         val position = kmplayer_gst_player_position_ms(handle)
         val duration = kmplayer_gst_player_duration_ms(handle)
         val buffered = kmplayer_gst_player_buffered_end_ms(handle)
         val seekable = kmplayer_gst_player_is_seekable(handle) != 0
         val resolvedDuration = duration.takeIf { it >= 0L }
         val audioInfo = queryAudioInfo(resolvedDuration)
-        mutableState.update {
+        updateStateAndAnchor {
             it.copy(
-                position = position.coerceAtLeast(0L).milliseconds,
-                bufferedPosition = buffered.takeIf { value -> value >= 0L }?.milliseconds,
-                duration = resolvedDuration?.milliseconds,
+                position = if (position >= 0L) position.milliseconds else it.position,
+                bufferedPosition = buffered.takeIf { value -> value >= 0L }?.milliseconds ?: it.bufferedPosition,
+                duration = resolvedDuration?.milliseconds ?: it.duration,
                 seekable = seekable,
                 isLive = duration < 0L && it.mediaStatus == KMMediaStatus.Ready,
                 audioInfo = audioInfo ?: it.audioInfo,
             )
         }
+    }
+
+    private fun checkDriftAndMetadata() {
+        val position = kmplayer_gst_player_position_ms(handle)
+        val duration = kmplayer_gst_player_duration_ms(handle)
+        val buffered = kmplayer_gst_player_buffered_end_ms(handle)
+        val seekable = kmplayer_gst_player_is_seekable(handle) != 0
+        val resolvedDuration = duration.takeIf { it >= 0L }
+        val audioInfo = queryAudioInfo(resolvedDuration)
+
+        val current = mutableState.value
+        val predictedMs = positionAnchor.predictedPositionMs()
+        val posDrifted = position >= 0L && abs(position - predictedMs) > DRIFT_RESYNC_THRESHOLD_MS
+        val nextDuration = resolvedDuration?.milliseconds ?: current.duration
+        val nextBuffered = buffered.takeIf { it >= 0L }?.milliseconds ?: current.bufferedPosition
+        val nextIsLive = duration < 0L && current.mediaStatus == KMMediaStatus.Ready
+        val nextAudioInfo = audioInfo ?: current.audioInfo
+
+        val changed = posDrifted ||
+            nextDuration != current.duration ||
+            seekable != current.seekable ||
+            nextIsLive != current.isLive ||
+            nextAudioInfo != current.audioInfo ||
+            hasMeaningfulBufferChange(current.bufferedPosition, nextBuffered, nextDuration)
+
+        if (!changed) return
+
+        updateStateAndAnchor {
+            it.copy(
+                position = if (position >= 0L) position.milliseconds else it.position,
+                bufferedPosition = nextBuffered,
+                duration = nextDuration,
+                seekable = seekable,
+                isLive = nextIsLive,
+                audioInfo = nextAudioInfo,
+            )
+        }
+        if (posDrifted) playbackClock.notifyChanged()
+    }
+
+    private fun hasMeaningfulBufferChange(
+        previous: Duration?,
+        next: Duration?,
+        duration: Duration?,
+    ): Boolean {
+        if (previous == next) return false
+        if (previous == null || next == null) return true
+        val prevMs = previous.inWholeMilliseconds
+        val nextMs = next.inWholeMilliseconds
+        if (abs(nextMs - prevMs) >= BUFFER_PUBLISH_DELTA_MS) return true
+        val durMs = duration?.inWholeMilliseconds ?: return false
+        return durMs > 0L && nextMs >= durMs && prevMs < durMs
     }
 
     private fun queryAudioInfo(durationMs: Long?): KMAudioStreamInfo? = memScoped {
@@ -561,7 +693,7 @@ internal class GStreamerKMPlayerBackend(
                     val seekable = kmplayer_gst_player_is_seekable(handle) != 0
                     val resolvedDuration = duration.takeIf { it >= 0L }
                     val audioInfo = queryAudioInfo(resolvedDuration)
-                    mutableState.update {
+                    updateStateAndAnchor {
                         it.copy(
                             mediaStatus = KMMediaStatus.Ready,
                             isBuffering = false,
@@ -578,13 +710,40 @@ internal class GStreamerKMPlayerBackend(
                     mutableEvents.tryEmit(KMPlayerEvent.MediaLoaded)
                 }
                 KMPLAYER_GST_EVENT_ENDED.toInt() -> {
-                    mutableState.update { it.copy(mediaStatus = KMMediaStatus.Ended, playWhenReady = false, isBuffering = false) }
+                    val position = kmplayer_gst_player_position_ms(handle)
+                    val duration = kmplayer_gst_player_duration_ms(handle)
+                    updateStateAndAnchor {
+                        val endPosMs = duration.takeIf { d -> d >= 0L }
+                            ?: position.takeIf { p -> p >= 0L }
+                            ?: it.position.inWholeMilliseconds
+                        it.copy(
+                            mediaStatus = KMMediaStatus.Ended,
+                            playWhenReady = false,
+                            isBuffering = false,
+                            position = endPosMs.milliseconds,
+                        )
+                    }
                     playbackClock.notifyChanged()
                     mutableEvents.tryEmit(KMPlayerEvent.MediaEnded)
                 }
                 KMPLAYER_GST_EVENT_ERROR.toInt() -> handleErrorEvent(message)
                 KMPLAYER_GST_EVENT_BUFFERING.toInt() -> {
-                    mutableState.update { it.copy(isBuffering = event.second < 100) }
+                    val position = kmplayer_gst_player_position_ms(handle)
+                    val buffered = kmplayer_gst_player_buffered_end_ms(handle)
+                    updateStateAndAnchor {
+                        it.copy(
+                            isBuffering = event.second < 100,
+                            position = if (position >= 0L) position.milliseconds else it.position,
+                            bufferedPosition = buffered.takeIf { value -> value >= 0L }?.milliseconds ?: it.bufferedPosition,
+                        )
+                    }
+                    playbackClock.notifyChanged()
+                }
+                KMPLAYER_GST_EVENT_DURATION_CHANGED.toInt(),
+                KMPLAYER_GST_EVENT_CLOCK_LOST.toInt(),
+                KMPLAYER_GST_EVENT_STATE_CHANGED.toInt(),
+                -> {
+                    refreshAnchorSnapshot()
                     playbackClock.notifyChanged()
                 }
                 KMPLAYER_GST_EVENT_TITLE.toInt() -> {
@@ -611,7 +770,7 @@ internal class GStreamerKMPlayerBackend(
         val text = message.usePinned { it.addressOf(0).toKString() }
         val error = KMPlayerError("gstreamer", text.ifBlank { "GStreamer playback failed" })
         if (mutableState.value.mediaStatus == KMMediaStatus.Error) return
-        mutableState.update {
+        updateStateAndAnchor {
             it.copy(
                 mediaStatus = KMMediaStatus.Error,
                 isBuffering = false,

@@ -153,6 +153,12 @@ internal class MediaFoundationKMPlayerBackend(
         nativeVideoSurface = videoAllowed,
     )
 
+    override fun livePosition(): Duration = withNativeLock {
+        if (closed) return@withNativeLock mutableState.value.position
+        val liveMs = kmplayer_mf_player_position_ms(masterHandle)
+        if (liveMs >= 0L) liveMs.milliseconds else mutableState.value.position
+    }
+
     internal val engineHandle: ULong?
         get() = withNativeLock { if (closed) null else kmplayer_mf_player_engine(handle).takeIf { it != 0UL } }
 
@@ -381,7 +387,10 @@ internal class MediaFoundationKMPlayerBackend(
                 kmplayer_mf_player_seek_ms(handle, kmplayer_mf_player_position_ms(masterHandle).coerceAtLeast(0L))
                 kmplayer_mf_player_play(handle)
             }
-            mutableState.update { it.copy(playWhenReady = true) }
+            mutableState.update {
+                val nextStatus = if (it.mediaStatus == KMMediaStatus.Ended) KMMediaStatus.Ready else it.mediaStatus
+                it.copy(mediaStatus = nextStatus, playWhenReady = true)
+            }
         }
         res
     }
@@ -416,8 +425,14 @@ internal class MediaFoundationKMPlayerBackend(
         analyzer?.reset()
         val ms = position.inWholeMilliseconds.coerceAtLeast(0L)
         val res = kmplayer_mf_player_seek_ms(masterHandle, ms)
-        if (res != 0 && isMergedMode && videoEnabled && videoReady) {
-            kmplayer_mf_player_seek_ms(handle, ms)
+        if (res != 0) {
+            if (isMergedMode && videoEnabled && videoReady) {
+                kmplayer_mf_player_seek_ms(handle, ms)
+            }
+            mutableState.update {
+                val nextStatus = if (it.mediaStatus == KMMediaStatus.Ended) KMMediaStatus.Ready else it.mediaStatus
+                it.copy(mediaStatus = nextStatus, position = ms.milliseconds)
+            }
         }
         res
     }
@@ -561,6 +576,9 @@ internal class MediaFoundationKMPlayerBackend(
         isBuffering: Boolean? = null,
         clearError: Boolean = false,
     ) {
+        if (mediaStatus == null && mutableState.value.mediaStatus !in setOf(KMMediaStatus.Ready, KMMediaStatus.Opening)) {
+            return
+        }
         val position = kmplayer_mf_player_position_ms(handle)
         val duration = kmplayer_mf_player_duration_ms(handle)
         val buffered = kmplayer_mf_player_buffered_end_ms(handle)
@@ -591,6 +609,9 @@ internal class MediaFoundationKMPlayerBackend(
         isBuffering: Boolean? = null,
         clearError: Boolean = false,
     ) {
+        if (mediaStatus == null && mutableState.value.mediaStatus !in setOf(KMMediaStatus.Ready, KMMediaStatus.Opening)) {
+            return
+        }
         val position = kmplayer_mf_player_position_ms(audio)
         val audioDur = kmplayer_mf_player_duration_ms(audio).takeIf { it >= 0L }
         val videoDur = if (videoEnabled && videoReady) kmplayer_mf_player_duration_ms(video).takeIf { it >= 0L } else null
@@ -636,11 +657,19 @@ internal class MediaFoundationKMPlayerBackend(
             when (event) {
                 KMPLAYER_MF_EVENT_READY.toInt() -> handleMergedAudioReady(audio)
                 KMPLAYER_MF_EVENT_ENDED.toInt() -> {
+                    if (mutableState.value.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) {
+                        return@repeat
+                    }
                     kmplayer_mf_player_pause(handle)
                     audioBuffering = false
                     videoBuffering = false
                     mutableState.update {
-                        it.copy(mediaStatus = KMMediaStatus.Ended, playWhenReady = false, isBuffering = false)
+                        it.copy(
+                            mediaStatus = KMMediaStatus.Ended,
+                            playWhenReady = false,
+                            isBuffering = false,
+                            position = it.duration ?: it.position,
+                        )
                     }
                     mutableEvents.tryEmit(KMPlayerEvent.MediaEnded)
                 }
@@ -651,11 +680,17 @@ internal class MediaFoundationKMPlayerBackend(
                     mutableEvents.tryEmit(KMPlayerEvent.PlaybackError(error))
                 }
                 KMPLAYER_MF_EVENT_BUFFERING_STARTED.toInt() -> {
+                    if (mutableState.value.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) {
+                        return@repeat
+                    }
                     audioBuffering = true
                     kmplayer_mf_player_pause(handle)
                     mutableState.update { it.copy(isBuffering = true) }
                 }
                 KMPLAYER_MF_EVENT_BUFFERING_ENDED.toInt() -> {
+                    if (mutableState.value.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) {
+                        return@repeat
+                    }
                     audioBuffering = false
                     if (mutableState.value.playWhenReady && videoEnabled && videoReady) kmplayer_mf_player_play(handle)
                     refreshMergedProgress(
@@ -669,6 +704,9 @@ internal class MediaFoundationKMPlayerBackend(
     }
 
     private fun handleMergedAudioReady(audio: CPointer<kmplayer_mf_player>) {
+        if (mutableState.value.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) {
+            return
+        }
         val first = !audioReady
         audioReady = true
         audioBuffering = false
@@ -743,28 +781,8 @@ internal class MediaFoundationKMPlayerBackend(
             if (event == KMPLAYER_MF_EVENT_NONE.toInt()) return
 
             when (event) {
-                KMPLAYER_MF_EVENT_READY.toInt() -> {
-                    pendingSeekMs?.let { value ->
-                        kmplayer_mf_player_seek_ms(handle, value)
-                        pendingSeekMs = null
-                    }
-                    if (resumeAfterReconfigure) {
-                        kmplayer_mf_player_play(handle)
-                        resumeAfterReconfigure = false
-                    }
-                    refreshProgress(
-                        mediaStatus = KMMediaStatus.Ready,
-                        isBuffering = false,
-                        clearError = true,
-                    )
-                    mutableEvents.tryEmit(KMPlayerEvent.MediaLoaded)
-                }
-                KMPLAYER_MF_EVENT_ENDED.toInt() -> {
-                    mutableState.update {
-                        it.copy(mediaStatus = KMMediaStatus.Ended, playWhenReady = false, isBuffering = false)
-                    }
-                    mutableEvents.tryEmit(KMPlayerEvent.MediaEnded)
-                }
+                KMPLAYER_MF_EVENT_READY.toInt() -> handleSingleReady()
+                KMPLAYER_MF_EVENT_ENDED.toInt() -> handleSingleEnded()
                 KMPLAYER_MF_EVENT_ERROR.toInt() -> {
                     val text = message.usePinned { it.addressOf(0).toKString() }
                     val error = KMPlayerError(
@@ -775,13 +793,54 @@ internal class MediaFoundationKMPlayerBackend(
                     mutableEvents.tryEmit(KMPlayerEvent.PlaybackError(error))
                 }
                 KMPLAYER_MF_EVENT_BUFFERING_STARTED.toInt() -> {
-                    mutableState.update { it.copy(isBuffering = true) }
+                    if (mutableState.value.mediaStatus !in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) {
+                        mutableState.update { it.copy(isBuffering = true) }
+                    }
                 }
                 KMPLAYER_MF_EVENT_BUFFERING_ENDED.toInt() -> {
-                    refreshProgress(isBuffering = false)
+                    if (mutableState.value.mediaStatus !in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) {
+                        refreshProgress(isBuffering = false)
+                    }
                 }
             }
         }
+    }
+
+    private fun handleSingleReady() {
+        if (mutableState.value.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) {
+            return
+        }
+        val firstLoad = !audioReady
+        audioReady = true
+        pendingSeekMs?.let { value ->
+            kmplayer_mf_player_seek_ms(handle, value)
+            pendingSeekMs = null
+        }
+        if (resumeAfterReconfigure) {
+            kmplayer_mf_player_play(handle)
+            resumeAfterReconfigure = false
+        }
+        refreshProgress(
+            mediaStatus = KMMediaStatus.Ready,
+            isBuffering = false,
+            clearError = true,
+        )
+        if (firstLoad) mutableEvents.tryEmit(KMPlayerEvent.MediaLoaded)
+    }
+
+    private fun handleSingleEnded() {
+        if (mutableState.value.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) {
+            return
+        }
+        mutableState.update {
+            it.copy(
+                mediaStatus = KMMediaStatus.Ended,
+                playWhenReady = false,
+                isBuffering = false,
+                position = it.duration ?: it.position,
+            )
+        }
+        mutableEvents.tryEmit(KMPlayerEvent.MediaEnded)
     }
 
     private fun failure(code: String, message: String): KMResult.Failure =

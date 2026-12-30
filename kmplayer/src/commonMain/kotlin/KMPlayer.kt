@@ -300,7 +300,7 @@ public class KMPlayer internal constructor(
     public val capabilities: KMPlayerCapabilities get() = platformBackend.capabilities
 
     /** Current playback position. Use [seekTo] to change it. */
-    public val position: Duration get() = state.value.position
+    public val position: Duration get() = platformBackend.livePosition()
 
     /** Duration of the current item, or `null` while unknown/live. */
     public val duration: Duration? get() = state.value.duration

@@ -44,13 +44,56 @@ static const GUID KM_IID_IMFTransform =
     {0xbf94c121, 0x5b05, 0x4e6f, {0x80, 0x00, 0xba, 0x59, 0x89, 0x61, 0x41, 0x4d}};
 
 #include "kmplayer_mf_audio_tap_impl.h"
+#include "kmplayer_mf_flac_stream_impl.h"
 
-enum {
-    KM_PENDING_READY = 1 << 0,
-    KM_PENDING_ENDED = 1 << 1,
-    KM_PENDING_ERROR = 1 << 2,
-    KM_PENDING_BUFFERING_STARTED = 1 << 3,
-    KM_PENDING_BUFFERING_ENDED = 1 << 4,
+struct KMEventQueue {
+    static constexpr size_t kCapacity = 64;
+    SRWLOCK lock = SRWLOCK_INIT;
+    int items[kCapacity]{};
+    size_t head = 0;
+    size_t count = 0;
+
+    void clear() {
+        AcquireSRWLockExclusive(&lock);
+        head = 0;
+        count = 0;
+        ReleaseSRWLockExclusive(&lock);
+    }
+
+    void push(int event) {
+        AcquireSRWLockExclusive(&lock);
+        if (count > 0) {
+            const int last = items[(head + count - 1) % kCapacity];
+            if (last == event && event != KMPLAYER_MF_EVENT_ERROR && event != KMPLAYER_MF_EVENT_ENDED) {
+                ReleaseSRWLockExclusive(&lock);
+                return;
+            }
+        }
+        if (count == kCapacity) {
+            if (items[head] == KMPLAYER_MF_EVENT_ERROR || items[head] == KMPLAYER_MF_EVENT_ENDED) {
+                ReleaseSRWLockExclusive(&lock);
+                return;
+            }
+            head = (head + 1) % kCapacity;
+            --count;
+        }
+        items[(head + count) % kCapacity] = event;
+        ++count;
+        ReleaseSRWLockExclusive(&lock);
+    }
+
+    int pop() {
+        AcquireSRWLockExclusive(&lock);
+        if (count == 0) {
+            ReleaseSRWLockExclusive(&lock);
+            return KMPLAYER_MF_EVENT_NONE;
+        }
+        const int event = items[head];
+        head = (head + 1) % kCapacity;
+        --count;
+        ReleaseSRWLockExclusive(&lock);
+        return event;
+    }
 };
 
 struct kmplayer_mf_player;
@@ -82,6 +125,16 @@ private:
 
 struct KMHeaderProxy;
 struct KMRawStreamProxy;
+struct KMHlsProxy;
+
+struct KMHlsFallbackState {
+    std::mutex mu;
+    bool done = false;
+    bool ok = false;
+    std::string local_url;
+    std::string error_message;
+    KMHlsProxy *proxy = nullptr;
+};
 
 struct kmplayer_mf_player {
     KMIMFMediaEngine *engine = nullptr;
@@ -96,14 +149,32 @@ struct kmplayer_mf_player {
     ID3D11Texture2D *staging_texture = nullptr;
     int texture_width = 0;
     int texture_height = 0;
-    volatile LONG pending = 0;
+    KMEventQueue events;
     volatile LONG last_error = 0;
+    std::atomic<bool> metadata_seen{false};
+    std::atomic<bool> source_loaded{false};
+    std::atomic<bool> is_buffering{false};
+    bool ready_emitted = false;
+    bool ended_emitted = false;
+    ULONGLONG load_tick_ms = 0;
+    double last_eof_time = -1.0;
+    ULONGLONG eof_stall_since_ms = 0;
+    int requested_play_when_ready = 0;
+    std::string original_uri;
+    std::vector<std::pair<std::string, std::string>> original_headers;
+    std::string error_detail;
     bool mf_started = false;
     CO_MTA_USAGE_COOKIE mta_cookie = nullptr;
     double volume = 1.0;
     bool muted = false;
     KMHeaderProxy *header_proxy = nullptr;
     KMRawStreamProxy *raw_proxy = nullptr;
+    KMHlsProxy *hls_proxy = nullptr;
+    bool hls_fallback_attempted = false;
+    bool hls_fallback_in_progress = false;
+    std::atomic<bool> hls_fallback_cancel{false};
+    std::thread hls_fallback_thread;
+    KMHlsFallbackState hls_fallback_state;
 };
 
 static void km_copy_message(char *destination, size_t size, const char *source) {
@@ -399,6 +470,8 @@ static int km_load_local_file(
         InterlockedExchange(&player->last_error, static_cast<LONG>(hr));
         return 0;
     }
+
+    byte_stream = km_maybe_wrap_oversized_flac_stream(byte_stream, url_hint);
 
     player->engine->SetPreload(KM_MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
     player->engine->SetAutoPlay(play_when_ready ? TRUE : FALSE);
@@ -1055,6 +1128,8 @@ static bool km_parse_byte_range(
     return true;
 }
 
+#include "kmplayer_mf_hls_proxy_impl.h"
+
 struct KMRawStreamProxy {
     bool start(
         const std::string &mime_type,
@@ -1340,8 +1415,47 @@ private:
     std::vector<SOCKET> active_clients_;
 };
 
-static void km_queue(kmplayer_mf_player *player, LONG flag) {
-    if (player) InterlockedOr(&player->pending, flag);
+static void km_stop_hls_fallback(kmplayer_mf_player *player) {
+    if (!player) return;
+    player->hls_fallback_cancel.store(true);
+    if (player->hls_fallback_thread.joinable()) {
+        player->hls_fallback_thread.join();
+    }
+    KMHlsProxy *unattached = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(player->hls_fallback_state.mu);
+        unattached = player->hls_fallback_state.proxy;
+        player->hls_fallback_state.proxy = nullptr;
+        player->hls_fallback_state.done = false;
+        player->hls_fallback_state.ok = false;
+        player->hls_fallback_state.local_url.clear();
+        player->hls_fallback_state.error_message.clear();
+    }
+    if (unattached) {
+        unattached->stop();
+        delete unattached;
+    }
+    player->hls_fallback_in_progress = false;
+    if (player->hls_proxy) {
+        player->hls_proxy->stop();
+        delete player->hls_proxy;
+        player->hls_proxy = nullptr;
+    }
+}
+
+static void km_reset_playback_tracking(kmplayer_mf_player *player, int play_when_ready) {
+    player->events.clear();
+    InterlockedExchange(&player->last_error, 0);
+    player->metadata_seen.store(false, std::memory_order_release);
+    player->source_loaded.store(false, std::memory_order_release);
+    player->is_buffering.store(true, std::memory_order_release);
+    player->ready_emitted = false;
+    player->ended_emitted = false;
+    player->load_tick_ms = GetTickCount64();
+    player->last_eof_time = -1.0;
+    player->eof_stall_since_ms = 0;
+    player->requested_play_when_ready = play_when_ready ? 1 : 0;
+    player->error_detail.clear();
 }
 
 static void km_release_video_textures(kmplayer_mf_player *player) {
@@ -1409,31 +1523,60 @@ HRESULT STDMETHODCALLTYPE KMMediaEngineNotify::QueryInterface(REFIID iid, void *
 HRESULT STDMETHODCALLTYPE KMMediaEngineNotify::EventNotify(DWORD event, DWORD_PTR param1, DWORD param2) {
     AcquireSRWLockShared(&owner_lock_);
     kmplayer_mf_player *player = owner_;
-    if (!player) { ReleaseSRWLockShared(&owner_lock_); return S_OK; }
+    KMIMFMediaEngine *engine = player ? player->engine : nullptr;
+    if (!player || !engine) {
+        ReleaseSRWLockShared(&owner_lock_);
+        return S_OK;
+    }
 
     switch (event) {
+        case KM_MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
+            player->metadata_seen.store(true, std::memory_order_release);
+            break;
         case KM_MF_MEDIA_ENGINE_EVENT_LOADEDDATA:
         case KM_MF_MEDIA_ENGINE_EVENT_CANPLAY:
         case KM_MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH:
         case KM_MF_MEDIA_ENGINE_EVENT_PLAYING:
-            km_queue(player, KM_PENDING_READY | KM_PENDING_BUFFERING_ENDED);
+            if (!engine->IsEnded()) {
+                player->events.push(KMPLAYER_MF_EVENT_READY);
+                player->events.push(KMPLAYER_MF_EVENT_BUFFERING_ENDED);
+            }
             break;
         case KM_MF_MEDIA_ENGINE_EVENT_SEEKING:
-        case KM_MF_MEDIA_ENGINE_EVENT_WAITING:
-        case KM_MF_MEDIA_ENGINE_EVENT_STALLED:
         case KM_MF_MEDIA_ENGINE_EVENT_BUFFERINGSTARTED:
-            km_queue(player, KM_PENDING_BUFFERING_STARTED);
+            player->events.push(KMPLAYER_MF_EVENT_BUFFERING_STARTED);
+            break;
+        case KM_MF_MEDIA_ENGINE_EVENT_WAITING:
+            if (!(engine->IsPaused() && engine->GetReadyState() >= 2)) {
+                player->events.push(KMPLAYER_MF_EVENT_BUFFERING_STARTED);
+            }
+            break;
+        case KM_MF_MEDIA_ENGINE_EVENT_STALLED:
+            // STALLED has no paired BUFFERINGENDED in Media Foundation; ignore when paused or
+            // when sufficient future data is already buffered.
+            if (!engine->IsPaused() && engine->GetReadyState() < 3) {
+                player->events.push(KMPLAYER_MF_EVENT_BUFFERING_STARTED);
+            }
+            break;
+        case KM_MF_MEDIA_ENGINE_EVENT_PROGRESS:
+        case KM_MF_MEDIA_ENGINE_EVENT_SUSPEND:
+            if (player->is_buffering.load(std::memory_order_acquire)) {
+                const USHORT rs = engine->GetReadyState();
+                if (rs >= 3 || (engine->IsPaused() && rs >= 2)) {
+                    player->events.push(KMPLAYER_MF_EVENT_BUFFERING_ENDED);
+                }
+            }
             break;
         case KM_MF_MEDIA_ENGINE_EVENT_SEEKED:
         case KM_MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED:
-            km_queue(player, KM_PENDING_BUFFERING_ENDED);
+            player->events.push(KMPLAYER_MF_EVENT_BUFFERING_ENDED);
             break;
         case KM_MF_MEDIA_ENGINE_EVENT_ENDED:
-            km_queue(player, KM_PENDING_ENDED);
+            player->events.push(KMPLAYER_MF_EVENT_ENDED);
             break;
         case KM_MF_MEDIA_ENGINE_EVENT_ERROR:
             InterlockedExchange(&player->last_error, static_cast<LONG>(param2 ? param2 : param1));
-            km_queue(player, KM_PENDING_ERROR);
+            player->events.push(KMPLAYER_MF_EVENT_ERROR);
             break;
         default:
             break;
@@ -1569,6 +1712,7 @@ kmplayer_mf_player *kmplayer_mf_player_create(int audio_only, char *error_messag
 void kmplayer_mf_player_destroy(kmplayer_mf_player *player) {
     if (!player) return;
     if (player->notify) player->notify->detach();
+    km_stop_hls_fallback(player);
     if (player->engine) {
         player->engine->Pause();
         player->engine->Shutdown();
@@ -1628,8 +1772,11 @@ int kmplayer_mf_player_load_with_headers(
 ) {
     if (!player || !player->engine || !uri_utf8) return 0;
 
-    InterlockedExchange(&player->pending, 0);
-    InterlockedExchange(&player->last_error, 0);
+    km_stop_hls_fallback(player);
+    km_reset_playback_tracking(player, play_when_ready);
+    player->hls_fallback_attempted = false;
+    player->original_uri = uri_utf8;
+    player->original_headers.clear();
     player->engine->Pause();
     if (player->header_proxy) {
         player->header_proxy->stop();
@@ -1651,6 +1798,7 @@ int kmplayer_mf_player_load_with_headers(
             const char *value = header_values[index];
             if (name && name[0] && value) headers.emplace_back(name, value);
         }
+        player->original_headers = headers;
         if (!headers.empty()) {
             auto *proxy = new (std::nothrow) KMHeaderProxy();
             std::string local_url;
@@ -1666,7 +1814,9 @@ int kmplayer_mf_player_load_with_headers(
     std::wstring local_open_path;
     std::wstring local_url_hint;
     if (km_try_local_file_path_from_uri(effective_uri, local_open_path, local_url_hint)) {
-        return km_load_local_file(player, local_open_path, local_url_hint, play_when_ready);
+        const int ok = km_load_local_file(player, local_open_path, local_url_hint, play_when_ready);
+        if (ok) player->source_loaded.store(true, std::memory_order_release);
+        return ok;
     }
 
     const std::wstring uri = km_utf8_to_wide(effective_uri.c_str());
@@ -1680,7 +1830,11 @@ int kmplayer_mf_player_load_with_headers(
     // SetSource starts loading asynchronously and reports completion through the engine callback.
     const HRESULT hr = player->engine->SetSource(source);
     SysFreeString(source);
-    return SUCCEEDED(hr) ? 1 : 0;
+    if (SUCCEEDED(hr)) {
+        player->source_loaded.store(true, std::memory_order_release);
+        return 1;
+    }
+    return 0;
 }
 
 int kmplayer_mf_player_load(kmplayer_mf_player *player, const char *uri_utf8, int play_when_ready) {
@@ -1695,8 +1849,11 @@ int kmplayer_mf_player_load_raw(
 ) {
     if (!player || !player->engine || !raw || !raw->open || !raw->read || !raw->close_reader) return 0;
 
-    InterlockedExchange(&player->pending, 0);
-    InterlockedExchange(&player->last_error, 0);
+    km_stop_hls_fallback(player);
+    km_reset_playback_tracking(player, play_when_ready);
+    player->hls_fallback_attempted = true;
+    player->original_uri.clear();
+    player->original_headers.clear();
     player->engine->Pause();
     if (player->header_proxy) {
         player->header_proxy->stop();
@@ -1744,19 +1901,37 @@ int kmplayer_mf_player_load_raw(
         return 0;
     }
     player->raw_proxy = proxy;
+    player->source_loaded.store(true, std::memory_order_release);
     return 1;
 }
 
 int kmplayer_mf_player_play(kmplayer_mf_player *player) {
-    return player && player->engine && SUCCEEDED(player->engine->Play()) ? 1 : 0;
+    if (!player || !player->engine) return 0;
+    player->requested_play_when_ready = 1;
+    player->ended_emitted = false;
+    player->eof_stall_since_ms = 0;
+    if (player->hls_fallback_in_progress) return 1;
+    return SUCCEEDED(player->engine->Play()) ? 1 : 0;
 }
 
 int kmplayer_mf_player_pause(kmplayer_mf_player *player) {
-    return player && player->engine && SUCCEEDED(player->engine->Pause()) ? 1 : 0;
+    if (!player || !player->engine) return 0;
+    player->requested_play_when_ready = 0;
+    player->eof_stall_since_ms = 0;
+    if (player->hls_fallback_in_progress) return 1;
+    return SUCCEEDED(player->engine->Pause()) ? 1 : 0;
 }
 
 int kmplayer_mf_player_stop(kmplayer_mf_player *player) {
     if (!player || !player->engine) return 0;
+    player->requested_play_when_ready = 0;
+    player->ended_emitted = false;
+    player->is_buffering.store(false, std::memory_order_release);
+    player->eof_stall_since_ms = 0;
+    if (player->hls_fallback_in_progress) {
+        km_stop_hls_fallback(player);
+        return 1;
+    }
     HRESULT hr = player->engine->Pause();
     if (FAILED(hr)) return 0;
     hr = player->engine->SetCurrentTime(0.0);
@@ -1765,6 +1940,9 @@ int kmplayer_mf_player_stop(kmplayer_mf_player *player) {
 
 int kmplayer_mf_player_seek_ms(kmplayer_mf_player *player, int64_t position_ms) {
     if (!player || !player->engine) return 0;
+    player->ended_emitted = false;
+    player->eof_stall_since_ms = 0;
+    player->last_eof_time = -1.0;
     if (player->audio_tap) player->audio_tap->reset();
     if (position_ms < 0) position_ms = 0;
     return SUCCEEDED(player->engine->SetCurrentTime(static_cast<double>(position_ms) / 1000.0)) ? 1 : 0;
@@ -1988,13 +2166,184 @@ int kmplayer_mf_player_render_bgra(
     return 1;
 }
 
-static int km_take_pending(kmplayer_mf_player *player, LONG flag) {
-    for (;;) {
-        const LONG current = InterlockedCompareExchange(&player->pending, 0, 0);
-        if ((current & flag) == 0) return 0;
-        const LONG next = current & ~flag;
-        if (InterlockedCompareExchange(&player->pending, next, current) == current) return 1;
+static bool km_mf_buffered_reaches_end(KMIMFMediaEngine *engine, double dur) {
+    KMIMFMediaTimeRange *range = nullptr;
+    if (FAILED(engine->GetBuffered(&range)) || !range) return true;
+    const DWORD count = range->GetLength();
+    if (count == 0) {
+        range->Release();
+        return true;
     }
+    bool reaches_end = false;
+    for (DWORD i = 0; i < count; ++i) {
+        double end = 0.0;
+        if (SUCCEEDED(range->GetEnd(i, &end)) && end >= dur - 0.25) {
+            reaches_end = true;
+            break;
+        }
+    }
+    range->Release();
+    return reaches_end;
+}
+
+static void km_format_mf_error(kmplayer_mf_player *player, LONG error, char *message, size_t message_size) {
+    if (!message || message_size == 0) return;
+    if (!player->error_detail.empty()) {
+        std::snprintf(message, message_size, "%s (%ld)", player->error_detail.c_str(), error);
+    } else {
+        std::snprintf(message, message_size, "Media Foundation playback error (%ld)", error);
+    }
+}
+
+static void km_launch_hls_fallback(kmplayer_mf_player *player) {
+    player->hls_fallback_attempted = true;
+    player->hls_fallback_in_progress = true;
+    player->hls_fallback_cancel.store(false);
+    player->events.clear();
+    if (player->header_proxy) {
+        player->header_proxy->stop();
+        delete player->header_proxy;
+        player->header_proxy = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(player->hls_fallback_state.mu);
+        player->hls_fallback_state.done = false;
+        player->hls_fallback_state.ok = false;
+        player->hls_fallback_state.local_url.clear();
+        player->hls_fallback_state.error_message.clear();
+        player->hls_fallback_state.proxy = nullptr;
+    }
+    const std::string uri = player->original_uri;
+    const auto headers = player->original_headers;
+    player->hls_fallback_thread = std::thread([player, uri, headers]() {
+        auto *proxy = new (std::nothrow) KMHlsProxy();
+        std::string local_url;
+        std::string err_msg;
+        const bool ok = proxy && proxy->start(uri, headers, player->hls_fallback_cancel, local_url, err_msg);
+        if (!ok && proxy) {
+            proxy->stop();
+            delete proxy;
+            proxy = nullptr;
+        }
+        std::lock_guard<std::mutex> lock(player->hls_fallback_state.mu);
+        player->hls_fallback_state.ok = ok;
+        player->hls_fallback_state.local_url = std::move(local_url);
+        player->hls_fallback_state.error_message = std::move(err_msg);
+        player->hls_fallback_state.proxy = proxy;
+        player->hls_fallback_state.done = true;
+    });
+}
+
+static int km_poll_hls_fallback(kmplayer_mf_player *player, char *message, size_t message_size) {
+    bool done = false;
+    bool ok = false;
+    std::string local_url;
+    std::string err_msg;
+    KMHlsProxy *proxy = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(player->hls_fallback_state.mu);
+        done = player->hls_fallback_state.done;
+        if (done) {
+            ok = player->hls_fallback_state.ok;
+            local_url = std::move(player->hls_fallback_state.local_url);
+            err_msg = std::move(player->hls_fallback_state.error_message);
+            proxy = player->hls_fallback_state.proxy;
+            player->hls_fallback_state.proxy = nullptr;
+        }
+    }
+    if (!done) return KMPLAYER_MF_EVENT_NONE;
+
+    if (player->hls_fallback_thread.joinable()) player->hls_fallback_thread.join();
+    player->hls_fallback_in_progress = false;
+
+    if (ok && proxy && player->engine) {
+        const std::wstring wide_url = km_utf8_to_wide(local_url.c_str());
+        BSTR source = wide_url.empty() ? nullptr
+            : SysAllocStringLen(wide_url.data(), static_cast<UINT>(wide_url.size()));
+        if (source) {
+            player->hls_proxy = proxy;
+            km_reset_playback_tracking(player, player->requested_play_when_ready);
+            player->engine->SetPreload(KM_MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
+            player->engine->SetAutoPlay(player->requested_play_when_ready ? TRUE : FALSE);
+            if (player->audio_tap) player->audio_tap->reset();
+            const HRESULT hr = player->engine->SetSource(source);
+            SysFreeString(source);
+            if (SUCCEEDED(hr)) {
+                player->source_loaded.store(true, std::memory_order_release);
+                return KMPLAYER_MF_EVENT_NONE;
+            }
+            InterlockedExchange(&player->last_error, static_cast<LONG>(hr));
+        } else {
+            proxy->stop();
+            delete proxy;
+        }
+    } else if (proxy) {
+        proxy->stop();
+        delete proxy;
+    }
+
+    player->is_buffering.store(false, std::memory_order_release);
+    player->error_detail = std::move(err_msg);
+    const LONG error = InterlockedCompareExchange(&player->last_error, 0, 0);
+    km_format_mf_error(player, error, message, message_size);
+    return KMPLAYER_MF_EVENT_ERROR;
+}
+
+static int km_reconcile_mf_state(kmplayer_mf_player *player) {
+    if (!player->source_loaded.load(std::memory_order_acquire) || !player->engine) {
+        return KMPLAYER_MF_EVENT_NONE;
+    }
+    KMIMFMediaEngine *engine = player->engine;
+    if (!player->ended_emitted && engine->IsEnded()) {
+        player->ended_emitted = true;
+        player->is_buffering.store(false, std::memory_order_release);
+        player->eof_stall_since_ms = 0;
+        return KMPLAYER_MF_EVENT_ENDED;
+    }
+
+    const bool paused = engine->IsPaused() != FALSE;
+    const bool seeking = engine->IsSeeking() != FALSE;
+    if (!player->ended_emitted && player->ready_emitted && !paused && !seeking) {
+        const double dur = engine->GetDuration();
+        const double pos = engine->GetCurrentTime();
+        if (std::isfinite(dur) && dur > 0.5 && std::isfinite(pos) && pos >= dur - 0.05 &&
+            km_mf_buffered_reaches_end(engine, dur)) {
+            const ULONGLONG now = GetTickCount64();
+            if (player->eof_stall_since_ms == 0 || std::fabs(pos - player->last_eof_time) > 0.005) {
+                player->last_eof_time = pos;
+                player->eof_stall_since_ms = now;
+            } else if (now - player->eof_stall_since_ms >= 1500ULL) {
+                player->ended_emitted = true;
+                player->is_buffering.store(false, std::memory_order_release);
+                player->eof_stall_since_ms = 0;
+                engine->Pause();
+                return KMPLAYER_MF_EVENT_ENDED;
+            }
+        } else {
+            player->eof_stall_since_ms = 0;
+        }
+    } else {
+        player->eof_stall_since_ms = 0;
+    }
+
+    const USHORT rs = engine->GetReadyState();
+    if (!player->ready_emitted && !player->ended_emitted) {
+        const bool paused_metadata_ready = rs >= 1 &&
+            player->metadata_seen.load(std::memory_order_acquire) &&
+            paused && !seeking &&
+            (GetTickCount64() - player->load_tick_ms >= 1500ULL);
+        if (rs >= 2 || paused_metadata_ready) {
+            player->ready_emitted = true;
+            player->is_buffering.store(false, std::memory_order_release);
+            return KMPLAYER_MF_EVENT_READY;
+        }
+    }
+    if (player->ready_emitted && player->is_buffering.load(std::memory_order_acquire) &&
+        !seeking && (rs >= 3 || (paused && rs >= 2))) {
+        player->is_buffering.store(false, std::memory_order_release);
+        return KMPLAYER_MF_EVENT_BUFFERING_ENDED;
+    }
+    return KMPLAYER_MF_EVENT_NONE;
 }
 
 int kmplayer_mf_player_poll_event(
@@ -2003,16 +2352,60 @@ int kmplayer_mf_player_poll_event(
     size_t message_size
 ) {
     if (!player) return KMPLAYER_MF_EVENT_NONE;
-    if (km_take_pending(player, KM_PENDING_ERROR)) {
-        const LONG error = InterlockedCompareExchange(&player->last_error, 0, 0);
-        if (message && message_size > 0) {
-            std::snprintf(message, message_size, "Media Foundation playback error (%ld)", error);
-        }
-        return KMPLAYER_MF_EVENT_ERROR;
+    if (player->hls_fallback_in_progress) {
+        return km_poll_hls_fallback(player, message, message_size);
     }
-    if (km_take_pending(player, KM_PENDING_ENDED)) return KMPLAYER_MF_EVENT_ENDED;
-    if (km_take_pending(player, KM_PENDING_READY)) return KMPLAYER_MF_EVENT_READY;
-    if (km_take_pending(player, KM_PENDING_BUFFERING_STARTED)) return KMPLAYER_MF_EVENT_BUFFERING_STARTED;
-    if (km_take_pending(player, KM_PENDING_BUFFERING_ENDED)) return KMPLAYER_MF_EVENT_BUFFERING_ENDED;
-    return KMPLAYER_MF_EVENT_NONE;
+
+    constexpr LONG kMfEUnsupportedBytestreamType = static_cast<LONG>(0xC00D36C4UL);
+    for (;;) {
+        const int event = player->events.pop();
+        if (event == KMPLAYER_MF_EVENT_NONE) break;
+
+        if (event == KMPLAYER_MF_EVENT_ERROR) {
+            const LONG error = InterlockedCompareExchange(&player->last_error, 0, 0);
+            if (error == kMfEUnsupportedBytestreamType &&
+                !player->ready_emitted &&
+                !player->hls_fallback_attempted &&
+                km_is_hls_candidate_url(player->original_uri)) {
+                km_launch_hls_fallback(player);
+                return KMPLAYER_MF_EVENT_NONE;
+            }
+            player->is_buffering.store(false, std::memory_order_release);
+            player->eof_stall_since_ms = 0;
+            km_format_mf_error(player, error, message, message_size);
+            return KMPLAYER_MF_EVENT_ERROR;
+        }
+        if (event == KMPLAYER_MF_EVENT_ENDED) {
+            if (player->ended_emitted) continue;
+            player->ended_emitted = true;
+            player->is_buffering.store(false, std::memory_order_release);
+            player->eof_stall_since_ms = 0;
+            return KMPLAYER_MF_EVENT_ENDED;
+        }
+        if (event == KMPLAYER_MF_EVENT_READY) {
+            if (player->ended_emitted || (player->engine && player->engine->IsEnded())) {
+                if (!player->ended_emitted) {
+                    player->ended_emitted = true;
+                    player->is_buffering.store(false, std::memory_order_release);
+                    return KMPLAYER_MF_EVENT_ENDED;
+                }
+                continue;
+            }
+            player->ready_emitted = true;
+            player->is_buffering.store(false, std::memory_order_release);
+            return KMPLAYER_MF_EVENT_READY;
+        }
+        if (event == KMPLAYER_MF_EVENT_BUFFERING_STARTED) {
+            if (player->ended_emitted) continue;
+            player->is_buffering.store(true, std::memory_order_release);
+            return KMPLAYER_MF_EVENT_BUFFERING_STARTED;
+        }
+        if (event == KMPLAYER_MF_EVENT_BUFFERING_ENDED) {
+            if (!player->is_buffering.load(std::memory_order_acquire)) continue;
+            player->is_buffering.store(false, std::memory_order_release);
+            return KMPLAYER_MF_EVENT_BUFFERING_ENDED;
+        }
+    }
+
+    return km_reconcile_mf_state(player);
 }

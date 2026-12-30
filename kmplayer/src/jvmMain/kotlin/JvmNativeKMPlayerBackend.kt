@@ -404,7 +404,10 @@ internal class JvmNativeKMPlayerBackend private constructor(
             }
             analyzer?.reset()
             pendingSeek = target to System.nanoTime()
-            mutableState.update { it.copy(position = target.milliseconds) }
+            mutableState.update {
+                val nextStatus = if (it.mediaStatus == KMMediaStatus.Ended) KMMediaStatus.Ready else it.mediaStatus
+                it.copy(mediaStatus = nextStatus, position = target.milliseconds)
+            }
         }
         return result
     }
@@ -547,16 +550,25 @@ internal class JvmNativeKMPlayerBackend private constructor(
                     if (mutableState.value.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) return@repeat
                     handle?.let(bridge::player_pause)
                     refreshMergedProgress(audio, handle)
-                    mutableState.update { it.copy(mediaStatus = KMMediaStatus.Ended, playWhenReady = false, isBuffering = false) }
+                    mutableState.update {
+                        it.copy(
+                            mediaStatus = KMMediaStatus.Ended,
+                            playWhenReady = false,
+                            isBuffering = false,
+                            position = it.duration ?: it.position,
+                        )
+                    }
                     mutableEvents.tryEmit(KMPlayerEvent.MediaEnded)
                 }
                 3 -> reportError("native-playback", nativeError())
                 4 -> {
+                    if (mutableState.value.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) return@repeat
                     audioBuffering = true
                     handle?.let(bridge::player_pause)
                     mutableState.update { it.copy(isBuffering = true) }
                 }
                 5 -> {
+                    if (mutableState.value.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) return@repeat
                     audioBuffering = false
                     if (mutableState.value.playWhenReady && videoEnabled && videoSourceLoaded) {
                         handle?.let(bridge::player_play)
@@ -585,7 +597,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
                 return
             }
         }
-        if (saved.mediaStatus == KMMediaStatus.Idle) return
+        if (saved.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) return
         if (saved.playWhenReady) {
             if (bridge.player_play(audio) == 0) reportError("native-play", "$kind could not start playback")
             if (videoEnabled && videoSourceLoaded) {
@@ -693,12 +705,27 @@ internal class JvmNativeKMPlayerBackend private constructor(
                 2 -> {
                     if (mutableState.value.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) return@repeat
                     refreshProgress(player)
-                    mutableState.update { it.copy(mediaStatus = KMMediaStatus.Ended, playWhenReady = false, isBuffering = false) }
+                    mutableState.update {
+                        it.copy(
+                            mediaStatus = KMMediaStatus.Ended,
+                            playWhenReady = false,
+                            isBuffering = false,
+                            position = it.duration ?: it.position,
+                        )
+                    }
                     mutableEvents.tryEmit(KMPlayerEvent.MediaEnded)
                 }
                 3 -> reportError("native-playback", nativeError())
-                4 -> mutableState.update { it.copy(isBuffering = true) }
-                5 -> refreshProgress(player, isBuffering = false)
+                4 -> {
+                    if (mutableState.value.mediaStatus !in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) {
+                        mutableState.update { it.copy(isBuffering = true) }
+                    }
+                }
+                5 -> {
+                    if (mutableState.value.mediaStatus !in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) {
+                        refreshProgress(player, isBuffering = false)
+                    }
+                }
             }
         }
     }
@@ -720,7 +747,7 @@ internal class JvmNativeKMPlayerBackend private constructor(
                 return
             }
         }
-        if (saved.mediaStatus == KMMediaStatus.Idle) return
+        if (saved.mediaStatus in setOf(KMMediaStatus.Idle, KMMediaStatus.Error, KMMediaStatus.Ended)) return
         if (saved.playWhenReady && bridge.player_play(player) == 0) reportError("native-play", "$kind could not start playback")
         if (mutableState.value.mediaStatus != KMMediaStatus.Error) {
             refreshProgress(
