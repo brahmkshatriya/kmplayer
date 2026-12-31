@@ -39,6 +39,7 @@ typedef struct {
 
 struct kmplayer_gst_player {
     GstElement *playbin;
+    GstElement *playbin_volume;
     GstBus *bus;
     GstAppSink *video_sink;
 
@@ -632,7 +633,11 @@ static GstPadProbeReturn kmplayer_gst_pcm_pad_probe(GstPad *pad, GstPadProbeInfo
     return GST_PAD_PROBE_OK;
 }
 
-static GstElement *kmplayer_gst_create_pcm_tap_filter(kmplayer_gst_player *player) {
+static GstElement *kmplayer_gst_create_pcm_tap_filter(
+    kmplayer_gst_player *player,
+    GstElement **out_volume
+) {
+    if (out_volume) *out_volume = NULL;
     GstElement *convert = gst_element_factory_make("audioconvert", NULL);
     GstElement *capsfilter = gst_element_factory_make("capsfilter", NULL);
     if (!convert || !capsfilter) {
@@ -644,26 +649,47 @@ static GstElement *kmplayer_gst_create_pcm_tap_filter(kmplayer_gst_player *playe
     g_object_set(G_OBJECT(capsfilter), "caps", caps, NULL);
     gst_caps_unref(caps);
 
+    GstElement *volume = out_volume ? gst_element_factory_make("volume", NULL) : NULL;
+    if (volume) {
+        g_object_set(
+            G_OBJECT(volume),
+            "volume", player->volume,
+            "mute", player->muted ? TRUE : FALSE,
+            NULL
+        );
+    }
+
     GstElement *bin = gst_bin_new(NULL);
-    gst_bin_add_many(GST_BIN(bin), convert, capsfilter, NULL);
-    if (!gst_element_link(convert, capsfilter)) {
+    if (volume) {
+        gst_bin_add_many(GST_BIN(bin), convert, capsfilter, volume, NULL);
+    } else {
+        gst_bin_add_many(GST_BIN(bin), convert, capsfilter, NULL);
+    }
+    gboolean linked = volume
+        ? gst_element_link_many(convert, capsfilter, volume, NULL)
+        : gst_element_link(convert, capsfilter);
+    if (!linked) {
         gst_object_unref(bin);
         return NULL;
     }
 
     GstPad *sink = gst_element_get_static_pad(convert, "sink");
-    GstPad *source = gst_element_get_static_pad(capsfilter, "src");
+    GstPad *probe_pad = gst_element_get_static_pad(capsfilter, "src");
+    GstPad *source = volume
+        ? gst_element_get_static_pad(volume, "src")
+        : (probe_pad ? GST_PAD(gst_object_ref(probe_pad)) : NULL);
     kmplayer_gst_pcm_tap *tap = (kmplayer_gst_pcm_tap *)calloc(1, sizeof(kmplayer_gst_pcm_tap));
-    if (!tap || !sink || !source) {
+    if (!tap || !sink || !probe_pad || !source) {
         if (tap) free(tap);
         if (sink) gst_object_unref(sink);
+        if (probe_pad) gst_object_unref(probe_pad);
         if (source) gst_object_unref(source);
         gst_object_unref(bin);
         return NULL;
     }
     tap->player = player;
     gst_pad_add_probe(
-        source,
+        probe_pad,
         GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
         kmplayer_gst_pcm_pad_probe,
         tap,
@@ -673,7 +699,11 @@ static GstElement *kmplayer_gst_create_pcm_tap_filter(kmplayer_gst_player *playe
     gst_element_add_pad(bin, gst_ghost_pad_new("sink", sink));
     gst_element_add_pad(bin, gst_ghost_pad_new("src", source));
     gst_object_unref(sink);
+    gst_object_unref(probe_pad);
     gst_object_unref(source);
+    if (out_volume && volume) {
+        *out_volume = GST_ELEMENT(gst_object_ref(volume));
+    }
     return gst_object_ref_sink(bin);
 }
 
@@ -769,10 +799,24 @@ kmplayer_gst_player *kmplayer_gst_player_create(int audio_only, char *error_mess
         player->playbin, "deep-element-added", G_CALLBACK(kmplayer_gst_on_deep_element_added), player);
     player->bus = gst_element_get_bus(player->playbin);
 
-    GstElement *analysis = kmplayer_gst_create_pcm_tap_filter(player);
+    GstElement *analysis = kmplayer_gst_create_pcm_tap_filter(player, &player->playbin_volume);
     if (analysis) {
         g_object_set(player->playbin, "audio-filter", analysis, NULL);
         gst_object_unref(analysis);
+    } else {
+        GstElement *soft_volume = gst_element_factory_make("volume", NULL);
+        if (soft_volume) {
+            g_object_set(
+                G_OBJECT(soft_volume),
+                "volume", player->volume,
+                "mute", player->muted ? TRUE : FALSE,
+                NULL
+            );
+            gst_object_ref_sink(soft_volume);
+            player->playbin_volume = GST_ELEMENT(gst_object_ref(soft_volume));
+            g_object_set(player->playbin, "audio-filter", soft_volume, NULL);
+            gst_object_unref(soft_volume);
+        }
     }
 
     if (audio_only) {
@@ -856,6 +900,10 @@ void kmplayer_gst_player_destroy(kmplayer_gst_player *player) {
     g_mutex_clear(&player->pcm_lock);
     g_mutex_clear(&player->audio_info_lock);
     g_mutex_clear(&player->missing_plugins_lock);
+    if (player->playbin_volume) {
+        gst_object_unref(player->playbin_volume);
+        player->playbin_volume = NULL;
+    }
     if (player->playbin) gst_object_unref(player->playbin);
     free(player);
 }
@@ -993,7 +1041,7 @@ int kmplayer_gst_player_load_merged(
         return 0;
     }
 
-    GstElement *analysis = kmplayer_gst_create_pcm_tap_filter(player);
+    GstElement *analysis = kmplayer_gst_create_pcm_tap_filter(player, NULL);
 
     GstCaps *caps = gst_caps_from_string("video/x-raw,format=BGRA");
     g_object_set(
@@ -1121,7 +1169,11 @@ int kmplayer_gst_player_seek_ms(kmplayer_gst_player *player, int64_t position_ms
 int kmplayer_gst_player_set_volume(kmplayer_gst_player *player, double volume_0_to_1) {
     if (!player || !isfinite(volume_0_to_1) || volume_0_to_1 < 0.0 || volume_0_to_1 > 10.0) return 0;
     player->volume = volume_0_to_1;
-    g_object_set(G_OBJECT(player->playbin), "volume", volume_0_to_1, NULL);
+    if (player->playbin_volume) {
+        g_object_set(G_OBJECT(player->playbin_volume), "volume", volume_0_to_1, NULL);
+    } else {
+        g_object_set(G_OBJECT(player->playbin), "volume", volume_0_to_1, NULL);
+    }
     if (player->merged_volume) {
         g_object_set(G_OBJECT(player->merged_volume), "volume", volume_0_to_1, NULL);
     }
@@ -1131,7 +1183,11 @@ int kmplayer_gst_player_set_volume(kmplayer_gst_player *player, double volume_0_
 int kmplayer_gst_player_set_muted(kmplayer_gst_player *player, int muted) {
     if (!player) return 0;
     player->muted = muted ? 1 : 0;
-    g_object_set(G_OBJECT(player->playbin), "mute", muted ? TRUE : FALSE, NULL);
+    if (player->playbin_volume) {
+        g_object_set(G_OBJECT(player->playbin_volume), "mute", muted ? TRUE : FALSE, NULL);
+    } else {
+        g_object_set(G_OBJECT(player->playbin), "mute", muted ? TRUE : FALSE, NULL);
+    }
     if (player->merged_volume) {
         g_object_set(G_OBJECT(player->merged_volume), "mute", muted ? TRUE : FALSE, NULL);
     }
