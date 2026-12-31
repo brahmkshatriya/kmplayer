@@ -89,6 +89,7 @@ internal class AndroidKMPlayerBackend internal constructor(
     internal val player: ExoPlayer,
     private val videoAllowed: Boolean,
     initialVideoEnabled: Boolean,
+    private val audioOffloadEnabled: Boolean,
     private val audioTap: KMAndroidAudioTap,
     private val gainProcessor: KMAndroidGainAudioProcessor,
     private val playbackClock: KMAndroidPlaybackClock,
@@ -218,7 +219,7 @@ internal class AndroidKMPlayerBackend internal constructor(
         override fun onPlayerError(error: PlaybackException) {
             val kmError = KMPlayerError(
                 code = "media3-${error.errorCode}",
-                message = error.message ?: "Media3 playback failed",
+                message = formatMedia3ErrorMessage(error),
                 cause = error,
             )
             mutableState.update { it.copy(mediaStatus = KMMediaStatus.Error, isBuffering = false, error = kmError) }
@@ -411,13 +412,23 @@ internal class AndroidKMPlayerBackend internal constructor(
     }
 
     private fun applyAudioOffloadPolicy() {
-        val disableOffload = videoEnabled || analyzer != null || (!muted && requestedVolume > 100.0)
+        val disableOffload = shouldDisableAndroidAudioOffload(
+            audioOffloadEnabled = audioOffloadEnabled,
+            videoEnabled = videoEnabled,
+            hasAnalyzer = analyzer != null,
+            volumeBoosted = !muted && requestedVolume > 100.0,
+        )
         if (lastOffloadDisabled == disableOffload) return
         applyVideoMode(videoEnabled)
     }
 
     private fun applyVideoMode(enabled: Boolean) {
-        val disableOffload = enabled || analyzer != null || (!muted && requestedVolume > 100.0)
+        val disableOffload = shouldDisableAndroidAudioOffload(
+            audioOffloadEnabled = audioOffloadEnabled,
+            videoEnabled = enabled,
+            hasAnalyzer = analyzer != null,
+            volumeBoosted = !muted && requestedVolume > 100.0,
+        )
         lastOffloadDisabled = disableOffload
         val offloadPreferences = TrackSelectionParameters.AudioOffloadPreferences.Builder()
             .setAudioOffloadMode(
@@ -1161,15 +1172,22 @@ internal actual fun createPlatformKMPlayerBackend(config: KMPlayerConfig): KMRes
             var builtPlayer: ExoPlayer? = null
             try {
                 val mediaSourceFactory = DefaultMediaSourceFactory(context, createKMExtractorsFactory())
-                builtPlayer = ExoPlayer.Builder(context, renderersFactory)
+                val playerBuilder = ExoPlayer.Builder(context, renderersFactory)
                     .setMediaSourceFactory(mediaSourceFactory)
                     .setLooper(mainLooper)
-                    .build()
+                if (config.audioOffload) {
+                    // Compressed audio offload HALs (notably Samsung Exynos) can freeze or rewind
+                    // AudioTrack.getPlaybackHeadPosition() while DSP audio continues normally,
+                    // which trips Media3's 10s StuckPlayingDetector with ERROR_CODE_TIMEOUT.
+                    playerBuilder.setStuckPlayingDetectionTimeoutMs(Int.MAX_VALUE)
+                }
+                builtPlayer = playerBuilder.build()
                 AndroidKMPlayerBackend(
                     appContext = context.applicationContext,
                     player = builtPlayer,
                     videoAllowed = config.audioOnly != true,
                     initialVideoEnabled = config.audioOnly == false,
+                    audioOffloadEnabled = config.audioOffload,
                     audioTap = audioTap,
                     gainProcessor = gainProcessor,
                     playbackClock = playbackClock,
@@ -1218,4 +1236,68 @@ internal fun createKMExtractorsFactory(): ExtractorsFactory {
             responseHeaders: Map<String, List<String>>,
         ): Array<Extractor> = delegate.createExtractors(uri, responseHeaders) + KMAiffExtractor()
     }
+}
+
+private const val MAX_MEDIA3_CAUSE_DEPTH = 6
+private val MEDIA3_WHITESPACE_REGEX = Regex("\\s+")
+
+internal fun shouldDisableAndroidAudioOffload(
+    audioOffloadEnabled: Boolean,
+    videoEnabled: Boolean,
+    hasAnalyzer: Boolean,
+    volumeBoosted: Boolean,
+): Boolean = !audioOffloadEnabled || videoEnabled || hasAnalyzer || volumeBoosted
+
+internal fun formatMedia3ErrorMessage(error: PlaybackException): String =
+    formatMedia3ErrorMessage(
+        message = error.message,
+        errorCodeName = runCatching { error.errorCodeName }.getOrNull(),
+        cause = error.cause,
+    )
+
+internal fun formatMedia3ErrorMessage(
+    message: String?,
+    errorCodeName: String?,
+    cause: Throwable?,
+): String {
+    val base = message?.trim().orEmpty().ifEmpty { "Media3 playback failed" }
+    val codeName = errorCodeName?.trim().orEmpty()
+    val causeSummary = extractMedia3CauseSummary(cause, base)
+    return buildString {
+        append(base)
+        if (causeSummary != null) {
+            append(": ")
+            append(causeSummary)
+        }
+        if (codeName.isNotEmpty() && !contains(codeName, ignoreCase = true)) {
+            append(" (")
+            append(codeName)
+            append(')')
+        }
+    }
+}
+
+private fun extractMedia3CauseSummary(root: Throwable?, alreadyShown: String): String? {
+    var current = root
+    var depth = 0
+    val visited = mutableListOf<Throwable>()
+    val parts = mutableListOf<String>()
+    while (current != null && depth < MAX_MEDIA3_CAUSE_DEPTH) {
+        if (visited.any { it === current }) break
+        visited += current
+        val name = current::class.simpleName?.takeIf(String::isNotBlank)
+        val msg = current.message?.trim()?.replace(MEDIA3_WHITESPACE_REGEX, " ").orEmpty()
+        val label = when {
+            name != null && msg.isNotEmpty() -> "$name: $msg"
+            msg.isNotEmpty() -> msg
+            name != null -> name
+            else -> ""
+        }
+        if (label.isNotEmpty() && !alreadyShown.contains(label, ignoreCase = true) && parts.none { it.equals(label, ignoreCase = true) }) {
+            parts += label
+        }
+        current = current.cause
+        depth++
+    }
+    return parts.take(2).joinToString(" <- ").takeIf(String::isNotEmpty)
 }

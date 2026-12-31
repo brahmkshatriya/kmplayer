@@ -266,6 +266,12 @@ public data class KMPlayerConfig(
     val audioOnly: Boolean? = null,
     /** On by default. Set to null to disable persistent HTTP media caching. */
     val cache: KMCacheConfig? = KMCacheConfig(),
+    /**
+     * Whether hardware compressed audio offload is allowed on supported platforms (Android).
+     * Disabled by default for compatibility across device audio HALs. Even when enabled,
+     * offload is bypassed automatically while video, an audio analyzer, or volume boost is active.
+     */
+    val audioOffload: Boolean = false,
 )
 
 /**
