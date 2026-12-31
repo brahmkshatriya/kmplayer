@@ -76,15 +76,80 @@ struct kmplayer_gst_player {
     int audio_channel_count;
     char audio_codec[128];
     char missing_plugins[1024];
+    char current_uri[1024];
     gulong source_setup_handler;
     gulong deep_element_handler;
 };
+
+static int kmplayer_has_element(const char *name);
+static int kmplayer_has_autoplug_element(const char *name);
 
 static void kmplayer_gst_reset_missing_plugins(kmplayer_gst_player *player) {
     if (!player) return;
     g_mutex_lock(&player->missing_plugins_lock);
     player->missing_plugins[0] = '\0';
     g_mutex_unlock(&player->missing_plugins_lock);
+}
+
+static void kmplayer_gst_set_current_uri(kmplayer_gst_player *player, const char *uri) {
+    if (!player) return;
+    g_mutex_lock(&player->missing_plugins_lock);
+    g_strlcpy(player->current_uri, uri ? uri : "", sizeof(player->current_uri));
+    g_mutex_unlock(&player->missing_plugins_lock);
+}
+
+static gboolean kmplayer_gst_uri_has_ext(const char *uri, const char *ext) {
+    if (!uri || !uri[0] || !ext || !ext[0]) return FALSE;
+    const char *end = uri + strlen(uri);
+    const char *q = strchr(uri, '?');
+    const char *h = strchr(uri, '#');
+    if (q && q < end) end = q;
+    if (h && h < end) end = h;
+    size_t ext_len = strlen(ext);
+    if ((size_t)(end - uri) < ext_len) return FALSE;
+    return g_ascii_strncasecmp(end - ext_len, ext, ext_len) == 0;
+}
+
+static void kmplayer_gst_extract_debug_reason(const gchar *debug, char *out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    if (!debug || !debug[0]) return;
+    const char *start = strchr(debug, '\n');
+    if (start) {
+        start++;
+    } else {
+        const char *colon = strstr(debug, "): ");
+        if (colon) {
+            const char *after = colon + 3;
+            const char *last_colon = strstr(after, ": ");
+            start = last_colon ? (last_colon + 2) : after;
+        } else {
+            const char *detail = strstr(debug, ": ");
+            start = detail ? (detail + 2) : debug;
+        }
+    }
+    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') start++;
+    size_t wi = 0;
+    gboolean prev_sep = FALSE;
+    for (const char *p = start; *p && wi + 1 < out_size; ++p) {
+        char c = *p;
+        if (c == '\r' || c == '\n') {
+            if (!prev_sep && wi > 0) {
+                if (wi + 2 < out_size) {
+                    out[wi++] = ';';
+                    out[wi++] = ' ';
+                }
+                prev_sep = TRUE;
+            }
+            continue;
+        }
+        if (c == '\t') c = ' ';
+        if (c == ' ' && (wi == 0 || prev_sep || out[wi - 1] == ' ')) continue;
+        out[wi++] = c;
+        prev_sep = FALSE;
+    }
+    while (wi > 0 && (out[wi - 1] == ' ' || out[wi - 1] == ';')) wi--;
+    out[wi] = '\0';
 }
 
 static void kmplayer_gst_format_missing_caps(const GstCaps *caps, char *out, size_t out_size) {
@@ -163,6 +228,7 @@ static void kmplayer_gst_record_missing_plugin(kmplayer_gst_player *player, cons
 
 static void kmplayer_gst_format_error_message(
     kmplayer_gst_player *player,
+    const char *src_name,
     const GError *error,
     const gchar *debug,
     char *message,
@@ -172,10 +238,13 @@ static void kmplayer_gst_format_error_message(
         ? error->message
         : "GStreamer playback error";
     char missing[1024];
+    char uri_copy[1024];
     missing[0] = '\0';
+    uri_copy[0] = '\0';
     if (player) {
         g_mutex_lock(&player->missing_plugins_lock);
         g_strlcpy(missing, player->missing_plugins, sizeof(missing));
+        g_strlcpy(uri_copy, player->current_uri, sizeof(uri_copy));
         g_mutex_unlock(&player->missing_plugins_lock);
     }
     if (!message || message_size == 0) return;
@@ -183,12 +252,59 @@ static void kmplayer_gst_format_error_message(
         g_snprintf(message, message_size, "%s (missing: %s)", base, missing);
         return;
     }
-    const gboolean is_missing_plugin =
-        error && error->domain == GST_CORE_ERROR && error->code == GST_CORE_ERROR_MISSING_PLUGIN;
-    if (is_missing_plugin && debug && debug[0]) {
-        const char *detail = strstr(debug, ": ");
-        const char *hint = (detail && detail[2]) ? (detail + 2) : debug;
-        g_snprintf(message, message_size, "%s (%s)", base, hint);
+
+    char reason[512];
+    kmplayer_gst_extract_debug_reason(debug, reason, sizeof(reason));
+    if (reason[0] != '\0' && g_ascii_strcasecmp(reason, base) == 0) {
+        reason[0] = '\0';
+    }
+
+    const gboolean has_src = src_name != NULL && src_name[0] != '\0';
+    const gboolean is_missing_flacparse =
+        error &&
+        error->domain == GST_STREAM_ERROR &&
+        kmplayer_gst_uri_has_ext(uri_copy, ".flac") &&
+        !kmplayer_has_autoplug_element("flacparse");
+
+    if (is_missing_flacparse) {
+        if (has_src && reason[0] != '\0') {
+            g_snprintf(
+                message,
+                message_size,
+                "%s (%s: %s; missing GStreamer plugin: flacparse / gst-plugins-good)",
+                base,
+                src_name,
+                reason
+            );
+        } else if (reason[0] != '\0') {
+            g_snprintf(
+                message,
+                message_size,
+                "%s (%s; missing GStreamer plugin: flacparse / gst-plugins-good)",
+                base,
+                reason
+            );
+        } else {
+            g_snprintf(
+                message,
+                message_size,
+                "%s (missing GStreamer plugin: flacparse / gst-plugins-good)",
+                base
+            );
+        }
+        return;
+    }
+
+    if (has_src && reason[0] != '\0') {
+        g_snprintf(message, message_size, "%s (%s: %s)", base, src_name, reason);
+        return;
+    }
+    if (reason[0] != '\0') {
+        g_snprintf(message, message_size, "%s (%s)", base, reason);
+        return;
+    }
+    if (has_src) {
+        g_snprintf(message, message_size, "%s (%s)", base, src_name);
         return;
     }
     g_strlcpy(message, base, message_size);
@@ -241,6 +357,14 @@ static int kmplayer_has_element(const char *name) {
     if (!factory) return 0;
     gst_object_unref(factory);
     return 1;
+}
+
+static int kmplayer_has_autoplug_element(const char *name) {
+    GstElementFactory *factory = gst_element_factory_find(name);
+    if (!factory) return 0;
+    const guint rank = gst_plugin_feature_get_rank(GST_PLUGIN_FEATURE(factory));
+    gst_object_unref(factory);
+    return rank > GST_RANK_NONE ? 1 : 0;
 }
 
 static void kmplayer_header_bag_init(kmplayer_gst_header_bag *bag) {
@@ -922,6 +1046,7 @@ int kmplayer_gst_player_load_with_headers(
     kmplayer_gst_clear_playbin_raw(player);
     kmplayer_gst_reset_audio_info(player);
     kmplayer_gst_reset_missing_plugins(player);
+    kmplayer_gst_set_current_uri(player, uri);
     if (player->last_sample) {
         gst_sample_unref(player->last_sample);
         player->last_sample = NULL;
@@ -954,6 +1079,7 @@ int kmplayer_gst_player_load_raw(
     kmplayer_gst_clear_playbin_raw(player);
     kmplayer_gst_reset_audio_info(player);
     kmplayer_gst_reset_missing_plugins(player);
+    kmplayer_gst_set_current_uri(player, "appsrc://");
     if (player->last_sample) {
         gst_sample_unref(player->last_sample);
         player->last_sample = NULL;
@@ -1006,6 +1132,7 @@ int kmplayer_gst_player_load_merged(
     kmplayer_gst_clear_playbin_raw(player);
     kmplayer_gst_reset_audio_info(player);
     kmplayer_gst_reset_missing_plugins(player);
+    kmplayer_gst_set_current_uri(player, audio_uri ? audio_uri : (video_uri ? video_uri : "appsrc://"));
     if (player->last_sample) {
         gst_sample_unref(player->last_sample);
         player->last_sample = NULL;
@@ -1147,6 +1274,7 @@ int kmplayer_gst_player_stop(kmplayer_gst_player *player) {
     if (!player) return 0;
     kmplayer_gst_reset_audio_info(player);
     kmplayer_gst_reset_missing_plugins(player);
+    kmplayer_gst_set_current_uri(player, NULL);
     return gst_element_set_state(kmplayer_active_pipeline(player), GST_STATE_READY) != GST_STATE_CHANGE_FAILURE;
 }
 
@@ -1518,7 +1646,14 @@ int kmplayer_gst_player_poll_event(
                 GError *error = NULL;
                 gchar *debug = NULL;
                 gst_message_parse_error(event, &error, &debug);
-                kmplayer_gst_format_error_message(player, error, debug, message, message_size);
+                kmplayer_gst_format_error_message(
+                    player,
+                    GST_MESSAGE_SRC_NAME(event),
+                    error,
+                    debug,
+                    message,
+                    message_size
+                );
                 if (error) g_error_free(error);
                 g_free(debug);
                 result = KMPLAYER_GST_EVENT_ERROR;
