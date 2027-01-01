@@ -4,6 +4,7 @@ import dev.brahmkshatriya.kmplayer.internal.KMMediaCache
 import dev.brahmkshatriya.kmplayer.internal.KMPlayerBackend
 import dev.brahmkshatriya.kmplayer.internal.browserCacheName
 import dev.brahmkshatriya.kmplayer.internal.diskDirectory
+import dev.brahmkshatriya.kmplayer.internal.isLoopbackHttpUrl
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +16,7 @@ import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration
@@ -126,6 +128,79 @@ class KMMediaCacheTest {
             assertEquals(listOf(url to headers), cache.storedWithHeaders)
         } finally { player.close() }
     }
+
+    @Test
+    fun detectsLoopbackHttpUrlsAccurately() {
+        assertTrue(isLoopbackHttpUrl("http://127.0.0.1:43210/raw-1/audio.webm"))
+        assertTrue(isLoopbackHttpUrl("http://127.1.2.3/stream.mp3"))
+        assertTrue(isLoopbackHttpUrl("https://localhost:8443/media.m4a"))
+        assertTrue(isLoopbackHttpUrl("http://proxy.localhost/media.opus"))
+        assertTrue(isLoopbackHttpUrl("http://[::1]:8080/raw-2/media.webm"))
+        assertTrue(isLoopbackHttpUrl("http://0.0.0.0:9000/stream.mp3"))
+        assertFalse(isLoopbackHttpUrl("https://cdn.example.org/song.mp3"))
+        assertFalse(isLoopbackHttpUrl("https://localhost.example.com/song.mp3"))
+        assertFalse(isLoopbackHttpUrl("http://127.0.0.999/song.mp3"))
+        assertFalse(isLoopbackHttpUrl("file:///tmp/song.mp3"))
+    }
+
+    @Test
+    fun loopbackProxyUrlsAreNeverLookedUpOrStored() = runBlocking {
+        val cache = TestMediaCache(cached = "file:///tmp/should-not-use.mp3")
+        val backend = CacheTestBackend()
+        val player = KMPlayer(backend, KMPlayerConfig(), cache)
+        try {
+            val urls = listOf(
+                "http://127.0.0.1:43210/raw-1/media.webm",
+                "http://localhost:8080/stream.mp3",
+                "http://[::1]:8080/stream.opus",
+            )
+            for (url in urls) {
+                assertIs<KMResult.Success<Unit>>(player.load(url, playWhenReady = true))
+            }
+            delay(100.milliseconds)
+            assertTrue(cache.lookups.isEmpty())
+            assertTrue(cache.stored.isEmpty())
+        } finally { player.close() }
+    }
+
+    @Test
+    fun cacheStoreWaitsUntilReadyAndNotBuffering() = runBlocking {
+        val url = "https://example.org/streaming-song.mp3"
+        val cache = TestMediaCache(cached = null)
+        val backend = CacheTestBackend(initialLoadStatus = KMMediaStatus.Opening)
+        val player = KMPlayer(backend, KMPlayerConfig(), cache)
+        try {
+            assertIs<KMResult.Success<Unit>>(player.load(url, playWhenReady = true))
+            delay(80.milliseconds)
+            assertTrue(cache.stored.isEmpty())
+
+            backend.emitState(KMPlayerState(mediaStatus = KMMediaStatus.Ready, isBuffering = true, uri = url))
+            delay(80.milliseconds)
+            assertTrue(cache.stored.isEmpty())
+
+            backend.emitState(KMPlayerState(mediaStatus = KMMediaStatus.Ready, isBuffering = false, uri = url))
+            withTimeout(2.seconds) {
+                while (cache.stored.isEmpty()) delay(10.milliseconds)
+            }
+            assertEquals(listOf(url), cache.stored)
+        } finally { player.close() }
+    }
+
+    @Test
+    fun stopCancelsDeferredCacheStore() = runBlocking {
+        val url = "https://example.org/abandoned-song.mp3"
+        val cache = TestMediaCache(cached = null)
+        val backend = CacheTestBackend(initialLoadStatus = KMMediaStatus.Opening)
+        val player = KMPlayer(backend, KMPlayerConfig(), cache)
+        try {
+            assertIs<KMResult.Success<Unit>>(player.load(url, playWhenReady = true))
+            delay(50.milliseconds)
+            assertIs<KMResult.Success<Unit>>(player.stop())
+            backend.emitState(KMPlayerState(mediaStatus = KMMediaStatus.Ready, isBuffering = false, uri = url))
+            delay(100.milliseconds)
+            assertTrue(cache.stored.isEmpty())
+        } finally { player.close() }
+    }
 }
 
 private class TestMediaCache(val cached: String?) : KMMediaCache {
@@ -148,19 +223,26 @@ private class TestMediaCache(val cached: String?) : KMMediaCache {
     override fun close() { closed = true }
 }
 
-private class CacheTestBackend(private val rejectLocalFiles: Boolean = false) : KMPlayerBackend {
+private class CacheTestBackend(
+    private val rejectLocalFiles: Boolean = false,
+    private val initialLoadStatus: KMMediaStatus = KMMediaStatus.Ready,
+) : KMPlayerBackend {
     private val mutableState = MutableStateFlow(KMPlayerState())
     override val state: StateFlow<KMPlayerState> = mutableState
     override val events: SharedFlow<KMPlayerEvent> = MutableSharedFlow()
     override val capabilities: KMPlayerCapabilities = KMPlayerCapabilities(backend = KMBackendKind.GStreamer, hls = true)
     val loaded = mutableListOf<KMMediaSource>()
 
+    fun emitState(state: KMPlayerState) {
+        mutableState.value = state
+    }
+
     override suspend fun load(source: KMMediaSource, playWhenReady: Boolean): KMResult<Unit> {
         loaded += source
         if (rejectLocalFiles && source.uri.startsWith("file:")) {
             return KMResult.Failure(KMPlayerError("cached-file-bad", "Cannot read cached file"))
         }
-        mutableState.value = KMPlayerState(mediaStatus = KMMediaStatus.Ready, uri = source.uri)
+        mutableState.value = KMPlayerState(mediaStatus = initialLoadStatus, uri = source.uri)
         return KMResult.Success(Unit)
     }
     override fun play(): KMResult<Unit> = KMResult.Success(Unit)

@@ -4,9 +4,11 @@ import dev.brahmkshatriya.kmplayer.internal.KMPlayerBackend
 import dev.brahmkshatriya.kmplayer.internal.KMMediaCache
 import dev.brahmkshatriya.kmplayer.internal.createPlatformKMPlayerBackend
 import dev.brahmkshatriya.kmplayer.internal.createPlatformMediaCache
+import dev.brahmkshatriya.kmplayer.internal.isLoopbackHttpUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.SharedFlow
@@ -14,6 +16,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -293,6 +297,7 @@ public class KMPlayer internal constructor(
     private val cacheDelegate = lazy { cacheOverride ?: config.cache?.let(::createPlatformMediaCache) }
     private val mediaCache: KMMediaCache? get() = cacheDelegate.value
     private val localUriMapping = MutableStateFlow<Pair<String, String>?>(null)
+    private val activeCacheJob = MutableStateFlow<Job?>(null)
     private val loadMutex = Mutex()
     /** Preserve the requested URL and expose completed cached files as fully buffered. */
     public val state: StateFlow<KMPlayerState> = combine(platformBackend.state, localUriMapping) { value, mapping ->
@@ -367,10 +372,12 @@ public class KMPlayer internal constructor(
 
     public suspend fun load(source: KMMediaSource, playWhenReady: Boolean = false): KMResult<Unit> =
         loadMutex.withLock {
-            // HLS, raw streams, and merged sources cannot be cached as a single static HTTP file.
+            cancelActiveCacheStore()
+            // HLS, raw streams, merged sources, and loopback proxies cannot be cached as a single static HTTP file.
             val cache = mediaCache?.takeIf {
                 !source.isRaw && !source.isMerged && !source.isHls &&
-                    (source.uri.startsWith("https://") || source.uri.startsWith("http://"))
+                    (source.uri.startsWith("https://") || source.uri.startsWith("http://")) &&
+                    !isLoopbackHttpUrl(source.uri)
             }
             val requestHeaders = source.headers.toMap()
             val previousMapping = localUriMapping.value
@@ -389,7 +396,7 @@ public class KMPlayer internal constructor(
                 localUriMapping.value = null
                 val result = platformBackend.load(source, playWhenReady)
                 if (result is KMResult.Success) {
-                    if (cache != null) cacheScope.launch { cache.store(source.uri, requestHeaders) }
+                    if (cache != null) scheduleCacheStore(cache, source.uri, requestHeaders)
                 } else {
                     localUriMapping.value = previousMapping
                 }
@@ -400,9 +407,36 @@ public class KMPlayer internal constructor(
             }
         }
 
+    private fun cancelActiveCacheStore() {
+        activeCacheJob.getAndUpdate { null }?.cancel()
+    }
+
+    private fun scheduleCacheStore(
+        cache: KMMediaCache,
+        sourceUrl: String,
+        headers: Map<String, String>,
+    ) {
+        val job = cacheScope.launch {
+            val settled = platformBackend.state.first { current ->
+                current.uri == sourceUrl && (
+                    (current.mediaStatus == KMMediaStatus.Ready && !current.isBuffering) ||
+                        current.mediaStatus == KMMediaStatus.Error ||
+                        current.mediaStatus == KMMediaStatus.Released
+                    )
+            }
+            if (settled.mediaStatus == KMMediaStatus.Ready && !settled.isBuffering) {
+                cache.store(sourceUrl, headers)
+            }
+        }
+        activeCacheJob.getAndUpdate { job }?.cancel()
+    }
+
     public fun play(): KMResult<Unit> = platformBackend.play()
     public fun pause(): KMResult<Unit> = platformBackend.pause()
-    public fun stop(): KMResult<Unit> = platformBackend.stop()
+    public fun stop(): KMResult<Unit> {
+        cancelActiveCacheStore()
+        return platformBackend.stop()
+    }
     public fun seekTo(position: Duration): KMResult<Unit> = platformBackend.seekTo(position)
     public fun setVolume(volume: Double): KMResult<Unit> = platformBackend.setVolume(volume)
     public fun setMuted(muted: Boolean): KMResult<Unit> = platformBackend.setMuted(muted)
@@ -458,6 +492,7 @@ public class KMPlayer internal constructor(
     }
 
     override fun close() {
+        cancelActiveCacheStore()
         cacheScope.cancel()
         if (cacheDelegate.isInitialized()) mediaCache?.close()
         platformBackend.close()

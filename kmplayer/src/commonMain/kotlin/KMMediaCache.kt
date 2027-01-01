@@ -1,6 +1,7 @@
 package dev.brahmkshatriya.kmplayer.internal
 
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.HttpResponse
@@ -39,6 +40,51 @@ internal fun KMCacheConfig.diskDirectory(defaultBaseDirectory: String): String =
 internal fun KMCacheConfig.browserCacheName(): String =
     "kmplayer-${baseDirectory?.let { "$it/" } ?: ""}$cacheName-v1"
 
+/**
+ * Returns true when [url] targets a loopback or unspecified local address (such as an in-app
+ * HTTP proxy bridging a raw byte stream). Loopback URLs are ephemeral, locally served, and must
+ * never be cached to disk or re-fetched in the background.
+ */
+internal fun isLoopbackHttpUrl(url: String): Boolean {
+    val schemeEnd = url.indexOf("://")
+    if (schemeEnd < 0) return false
+    val scheme = url.substring(0, schemeEnd).lowercase()
+    if (scheme != "http" && scheme != "https") return false
+    val rest = url.substring(schemeEnd + 3)
+    val authorityEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+    val authority = (if (authorityEnd >= 0) rest.substring(0, authorityEnd) else rest)
+        .substringAfterLast('@')
+    if (authority.isEmpty()) return false
+    val host = if (authority.startsWith('[')) {
+        val close = authority.indexOf(']')
+        if (close <= 1) return false
+        authority.substring(1, close)
+    } else {
+        authority.substringBefore(':')
+    }.lowercase().trimEnd('.')
+    if (host == "localhost" ||
+        host.endsWith(".localhost") ||
+        host == "::1" ||
+        host == "0:0:0:0:0:0:0:1" ||
+        host == "0.0.0.0" ||
+        host == "::"
+    ) {
+        return true
+    }
+    val ipv4Part = if (host.startsWith("::ffff:")) host.removePrefix("::ffff:") else host
+    return isIpv4Loopback(ipv4Part)
+}
+
+private fun isIpv4Loopback(host: String): Boolean {
+    val parts = host.split('.')
+    return parts.size == 4 &&
+        parts[0].toIntOrNull() == 127 &&
+        parts.drop(1).all { part ->
+            val octet = part.toIntOrNull()
+            octet != null && octet in 0..255
+        }
+}
+
 /** Android and Kotlin/Native use the same on-disk layout and eviction algorithm. */
 internal class DiskKMMediaCache(
     cacheDirectory: String,
@@ -48,7 +94,16 @@ internal class DiskKMMediaCache(
     private val directory = cacheDirectory.toPath()
     private val mutex = Mutex()
     private val downloading = mutableSetOf<String>()
-    private val httpDelegate = lazy { HttpClient { expectSuccess = false } }
+    private val httpDelegate = lazy {
+        HttpClient {
+            expectSuccess = false
+            install(HttpTimeout) {
+                connectTimeoutMillis = CACHE_CONNECT_TIMEOUT_MS
+                socketTimeoutMillis = CACHE_SOCKET_TIMEOUT_MS
+                requestTimeoutMillis = CACHE_REQUEST_TIMEOUT_MS
+            }
+        }
+    }
     private val http get() = httpDelegate.value
 
     private fun entry(url: String, headers: Map<String, String>): Path {
@@ -75,7 +130,9 @@ internal class DiskKMMediaCache(
     }
 
     override suspend fun cachedUri(sourceUrl: String, headers: Map<String, String>): String? = withContext(Dispatchers.Default) {
-        if (!sourceUrl.startsWith("https://") && !sourceUrl.startsWith("http://")) return@withContext null
+        if (!sourceUrl.startsWith("https://") && !sourceUrl.startsWith("http://")) {
+            return@withContext null
+        }
         try {
             mutex.withLock {
                 val path = entry(sourceUrl, headers)
@@ -210,5 +267,11 @@ internal class DiskKMMediaCache(
     override fun close() {
         // The player cancels cache downloads before closing their HTTP client.
         if (httpDelegate.isInitialized()) http.close()
+    }
+
+    private companion object {
+        const val CACHE_CONNECT_TIMEOUT_MS = 15_000L
+        const val CACHE_SOCKET_TIMEOUT_MS = 20_000L
+        const val CACHE_REQUEST_TIMEOUT_MS = 120_000L
     }
 }
